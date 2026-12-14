@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from app.view.components.setting_card_group import CollapsibleSettingCardGroup
 
 
-FFMPEG_REPO = Repo("XiaoYouChR/Ghost-Downloader-FFmpeg", mirrors={"gitcode": "XiaoYouChR/Ghost-Downloader-FFmpeg"})
+FFMPEG_REPO = Repo("XiaoYouChR/Ghost-Downloader-FFmpeg")
 
 
 def buildAssetTarget() -> str:

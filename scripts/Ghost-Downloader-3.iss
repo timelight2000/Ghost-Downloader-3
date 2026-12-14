@@ -4,14 +4,14 @@
 #define MyAppName "Ghost Downloader"
 #define MyAppVersion "APPLICATION_VERSION"
 #define MyAppArchitectures "APPLICATION_ARCHITECTURES"
-#define MyAppPublisher "XiaoYouChR"
-#define MyAppURL "https://github.com/XiaoYouChR/Ghost-Downloader-3/"
+#define MyAppPublisher "timelight2000"
+#define MyAppURL "https://github.com/timelight2000/Ghost-Downloader-3/"
 #define MyAppExeName "Ghost-Downloader-3.exe"
 
 [Setup]
 ; NOTE: The value of AppId uniquely identifies this application. Do not use the same AppId value in installers for other applications.
 ; (To generate a new GUID, click Tools | Generate GUID inside the IDE.)
-AppId={{C7E5C3F5-8579-4C76-BC5F-2D18D82FD9B8}
+AppId={{78488CEF-82D4-44C9-AF6B-BCD761A9E5A1}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 VersionInfoVersion={#MyAppVersion}

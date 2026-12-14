@@ -207,7 +207,7 @@ def buildArgs() -> list[str]:
             '--msvc=latest',
             '--windows-icon-from-ico=app/assets/logo.ico',
             '--include-data-dir=app/assets/file_icons=app/assets/file_icons',
-            '--company-name=XiaoYouChR',
+            '--company-name=timelight2000',
             '--product-name="Ghost Downloader"',
             f'--file-version={BUILD_VERSION}',
             f'--product-version={BUILD_VERSION}',

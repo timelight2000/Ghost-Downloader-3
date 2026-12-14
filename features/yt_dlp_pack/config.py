@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from PySide6.QtWidgets import QWidget
     from app.view.components.setting_card_group import CollapsibleSettingCardGroup
 
-QJS_REPO = Repo("quickjs-ng/quickjs", mirrors={"gitcode": "XiaoYouChR/quickjs-mirror"})
+QJS_REPO = Repo("quickjs-ng/quickjs")
 QUALITY_VALUES = [0, 2160, 1440, 1080, 720, 480, 360]
 QUALITY_LABELS = [N("YtDlpConfig", "最高"), "4K", "2K", "1080P", "720P", "480P", "360P"]
 VIDEO_CODEC_VALUES = ["auto", "h264", "vp9", "av1"]

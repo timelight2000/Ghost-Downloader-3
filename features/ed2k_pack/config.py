@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
     from app.view.components.setting_card_group import CollapsibleSettingCardGroup
 
-KELPIE_REPO = Repo("XiaoYouChR/Kelpie", mirrors={"gitcode": "XiaoYouChR/Kelpie"})
+KELPIE_REPO = Repo("XiaoYouChR/Kelpie")
 DEFAULT_SERVER_LIST_SOURCES = [
     "https://upd.emule-security.org/server.met",
     "https://shortypower.org/server.met",

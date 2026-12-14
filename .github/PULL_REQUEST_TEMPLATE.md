@@ -1,5 +1,5 @@
 <!-- To use the English pull request template, create your PR with `template=en.md`. -->
-<!-- Example: https://github.com/XiaoYouChR/Ghost-Downloader-3/compare/main...your-branch?quick_pull=1&template=en.md -->
+<!-- Example: https://github.com/timelight2000/Ghost-Downloader-3/compare/main...your-branch?quick_pull=1&template=en.md -->
 
 <!-- 🚨 请不要跳过或删除下面的信息，它们都是评估与测试所需的信息，完整填写有助于更快通过评审 🚨 -->
 <!-- 👉 一个 PR 最好只解决一个 Issue，除非这些问题彼此关联 -->
