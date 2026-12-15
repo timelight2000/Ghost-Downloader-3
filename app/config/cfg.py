@@ -262,6 +262,10 @@ class Config(QConfig):
     maxReassignSize = RangeConfigItem(
         "GeneralDownload", "MaxReassignSize", 512, RangeValidator(64, 102400)
     )
+    proxyPoolEnabled = ConfigItem("GeneralDownload", "ProxyPoolEnabled", False, BoolValidator())
+    proxyPoolPath = ConfigItem(
+        "GeneralDownload", "ProxyPoolPath", str(APP_DATA_DIR / "proxy.txt"),
+    )
 
     # 分类
     isCategoryEnabled = ConfigItem("Category", "EnableCategory", False, BoolValidator())

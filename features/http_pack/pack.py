@@ -20,6 +20,7 @@ from app.models.task import (
 )
 from app.platform.filesystem import toSafeFilename
 from .task import HttpTask, HttpTaskStep
+from .proxy_pool import getProxyPool
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QWidget
@@ -48,12 +49,15 @@ async def probe(options: TaskOptions) -> RemoteFile:
         or next((v for k, v in options.headers.items() if k.lower() == "user-agent"), "")
     ) if profile == "auto" and not userAgent else ""
     emulation = toEmulation(profile, sourceUa)
+    pool = getProxyPool()
+    entry = pool.try_acquire() if pool is not None else None
     client = buildClient(
         emulation=emulation,
         headers=options.headers or None,
         userAgent=userAgent or None,
         sourceUserAgent=sourceUa,
         timeout=30,
+        proxyUrl=entry.url if entry is not None else None,
     )
 
     def rangeTotal(h: dict) -> int:
@@ -172,6 +176,8 @@ async def probe(options: TaskOptions) -> RemoteFile:
         lastModified = responseHeaders.get("last-modified", "")
     finally:
         client.close()
+        if entry is not None:
+            pool.release(entry, None)
 
     return RemoteFile(
         name=name,

@@ -15,6 +15,7 @@ from qfluentwidgets import (
 from app.view.components.scroll_area import FastScrollArea, PAGE_MARGIN
 
 from app.config.cfg import NoticeStyle, canShowPopup, cfg
+from app.config.paths import APP_DATA_DIR
 from app.i18n import toLanguageText, toLocalizedError
 from app.models.task import toTaskError
 from app.services.port_listener import ListenStatus
@@ -216,8 +217,24 @@ class SettingPage(QWidget):
     def _initNetworkGroup(self) -> None:
         self.networkGroup = CollapsibleSettingCardGroup(self.tr("网络设置"), "network", self.container)
         self.clientProfileCard = IdentitySettingCard()
+        self.proxyPoolPathCard = LineEditSettingCard(
+            FluentIcon.FOLDER, self.tr("代理列表"),
+            self.tr("proxy.txt，每行一个代理，支持 http/https/socks5 地址与 host:port[:user:pass] 简写"),
+            configItem=cfg.proxyPoolPath,
+            placeholder=str(APP_DATA_DIR / "proxy.txt"),
+        )
+        self.proxyPoolOpenButton = HyperlinkButton(self.proxyPoolPathCard)
+        self.proxyPoolOpenButton.setText(self.tr("打开"))
+        self.proxyPoolOpenButton.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(cfg.proxyPoolPath.value))
+        )
+        addCardWidget(self.proxyPoolPathCard, self.proxyPoolOpenButton)
         self.networkGroup.addSettingCards([
             ProxySettingCard(cfg.proxyServer, featureService=self._featureService),
+            SwitchSettingCard(FluentIcon.GLOBE, self.tr("代理池"),
+                              self.tr("HTTP/HTTPS 下载的每个连接使用代理池中不同的代理，速度不足自动切换；开启后全应用同时只运行一个下载任务"),
+                              cfg.proxyPoolEnabled),
+            self.proxyPoolPathCard,
             SwitchSettingCard(FluentIcon.CONNECT, self.tr("使用系统 DNS"),
                               self.tr("使用操作系统的 DNS 解析，兼容 TUN、VPN 和代理等网络环境"),
                               cfg.shouldUseSystemDns),

@@ -18,6 +18,10 @@ from app.client import buildClient, toEmulation
 from app.config.cfg import cfg
 from app.models.task import Task, TaskError, TaskStep, TaskStatus, SpecialFileSize
 from app.platform.file_writer import FileWriter
+from .proxy_pool import (
+    MAX_POOL_SUBWORKERS, MIN_WINDOW_BYTES, STRIKE_LIMIT, WINDOW_SECONDS,
+    ProxyEntry, ProxyPool, getProxyPool, maskProxyUrl,
+)
 
 STREAM_READ_TIMEOUT = 30
 MAX_BAD_RANGE_RESPONSES = 3
@@ -45,7 +49,7 @@ def matchRange(contentRange: bytes, start: int, end: int, total: int | None) -> 
     return int(first) == start and start <= int(last) <= end and total in {None, int(size)}
 
 
-@dataclass
+@dataclass(eq=False)
 class HttpSubworker:
     index: int
     start: int
@@ -55,6 +59,16 @@ class HttpSubworker:
     @property
     def position(self) -> int:
         return self.start + self.receivedBytes
+
+
+@dataclass
+class _SwProxyState:
+    """池模式下分片的代理运行时状态（不序列化）。"""
+    entry: ProxyEntry
+    windowStart: float = 0.0
+    windowBasePos: int = 0
+    windowed: bool = True
+    swap: bool = False
 
 
 @dataclass(kw_only=True, eq=False)
@@ -106,6 +120,8 @@ class HttpTaskStep(TaskStep):
     isAccelerated: bool = False
     isFinishing: bool = field(default=False, init=False, repr=False)
     subworkers: list[HttpSubworker] = field(default_factory=list, repr=False)
+    _proxyPool: ProxyPool | None = field(default=None, init=False, repr=False)
+    _swProxyState: dict[HttpSubworker, _SwProxyState] = field(default=None, init=False, repr=False)
 
     def rangeStep(self, start: int, end: int, path: Path) -> HttpTaskStep:
         isSmall = end - start < cfg.maxReassignSize.value * 1024
@@ -220,7 +236,7 @@ class HttpTaskStep(TaskStep):
         slowest = max(self.subworkers, key=lambda sw: sw.end - sw.position + 1)
         if slowest.end - slowest.position + 1 < cfg.maxReassignSize.value * 1024:
             return
-        for newSw in self._splitSlowest():
+        for newSw in self._splitSlowest(self._poolAdjustedCount(2)):
             self._taskGroup.create_task(self._runSubworker(newSw, self._writer))
 
     def _autoSpeedUp(self) -> None:
@@ -265,6 +281,111 @@ class HttpTaskStep(TaskStep):
                 logger.info("继续自动加速，subworker 增加比: {:.2%}, 速度提升比: {:.2%}",
                             workerRatio, speedRatio)
 
+    def _poolAdjustedCount(self, requested: int) -> int:
+        """池模式：拆分出的新分片数受代理池限制（总体并发上限 MAX_POOL_SUBWORKERS）。
+
+        _splitSlowest(count) 把最慢分片改写为 count 片：最慢分片自身复用已有代理，
+        只有 count-1 个新分片需要新代理，故上限各 +1。
+        """
+        pool = self._proxyPool
+        if pool is None:
+            return requested
+        cap = min(MAX_POOL_SUBWORKERS, pool.total_count())
+        active = sum(1 for sw in self.subworkers if sw.position <= sw.end)
+        return max(0, min(requested, cap - active + 1, pool.available_count() + 1))
+
+    def _bindProxy(self, subworker: HttpSubworker) -> _SwProxyState | None:
+        """池模式：为分片绑定代理。非池模式返回 None；无空闲代理时分片直接退出，区间由左侧分片并入。"""
+        pool = self._proxyPool
+        if pool is None:
+            return None
+        entry = pool.try_acquire()
+        if entry is None:
+            if subworker.index == 0:
+                raise TaskError("代理池为空，请检查 proxy.txt")
+            return None
+        state = _SwProxyState(
+            entry=entry,
+            windowStart=asyncio.get_running_loop().time(),
+            windowBasePos=subworker.receivedBytes,
+        )
+        self._swProxyState[subworker] = state
+        return state
+
+    def _releaseProxy(self, subworker: HttpSubworker, state: _SwProxyState | None, completed: bool) -> None:
+        """分片退出：完成 +1 并标 proven，其余场景中立释放。"""
+        self._swProxyState.pop(subworker, None)
+        if state is not None and state.entry is not None and self._proxyPool is not None:
+            self._proxyPool.release(state.entry, True if completed else None)
+            state.entry = None
+
+    async def _rotateProxy(self, subworker: HttpSubworker, state: _SwProxyState, proxyOk: bool) -> None:
+        """异常后重试：归还旧代理（代理无过错则中性，无响应且无数据则标黑），抽取新代理从当前偏移继续。"""
+        pool = self._proxyPool
+        old = state.entry
+        state.entry = None  # 先解绑：抽取失败抛出时，finally 不会重复归还
+        pool.release(old, None if proxyOk else False)
+        new = pool.try_acquire(exclude=old) or pool.try_acquire()
+        if new is None:
+            raise TaskError("代理池为空，请检查 proxy.txt")
+        state.entry = new
+        state.windowStart = asyncio.get_running_loop().time()
+        state.windowBasePos = subworker.receivedBytes
+        if proxyOk:
+            # 服务器侧问题（限流、状态码异常）：沿用 5 秒退避，避免热循环压垮服务器
+            await asyncio.sleep(5)
+        logger.info("分片 {} 切换代理 {} -> {}", subworker.index,
+                    maskProxyUrl(old.url), maskProxyUrl(new.url))
+
+    def _performProxySwap(self, subworker: HttpSubworker, state: _SwProxyState) -> None:
+        """监控判定代理慢：标黑并切换，从当前偏移继续 Range。"""
+        pool = self._proxyPool
+        old = state.entry
+        state.swap = False
+        state.entry = None  # 先解绑：抽取失败抛出时，finally 不会重复归还
+        pool.release(old, False)
+        new = pool.try_acquire(exclude=old) or pool.try_acquire()
+        if new is None:
+            raise TaskError("代理池为空，请检查 proxy.txt")
+        state.entry = new
+        state.windowStart = asyncio.get_running_loop().time()
+        state.windowBasePos = subworker.receivedBytes
+        logger.info("分片 {} 速度不足，代理标黑并切换 {} -> {}", subworker.index,
+                    maskProxyUrl(old.url), maskProxyUrl(new.url))
+
+    def _evalProxyWindows(self) -> None:
+        """池模式：评估各分片下载窗口，数据不足时请求换代理。
+
+        全局限速开启期间窗口冻结（单连接速度会被限速压低，评估会误杀好代理）。
+        """
+        pool = self._proxyPool
+        if pool is None:
+            return
+        pool.reload_if_changed()
+        now = asyncio.get_running_loop().time()
+        for subworker, state in list(self._swProxyState.items()):
+            if state.entry is None or not state.windowed or subworker not in self.subworkers:
+                continue
+            # UNKNOWN 大小的分片 end 是哨兵值，position>end 不是完成判据（退出时 _releaseProxy 会移除状态）
+            if subworker.end != SpecialFileSize.UNKNOWN and subworker.position > subworker.end:
+                continue
+            if cfg.isSpeedLimitEnabled.value:
+                state.windowStart = now
+                state.windowBasePos = subworker.receivedBytes
+                continue
+            if now - state.windowStart < WINDOW_SECONDS:
+                continue
+            windowBytes = subworker.receivedBytes - state.windowBasePos
+            state.windowStart = now
+            state.windowBasePos = subworker.receivedBytes
+            if windowBytes == 0:
+                state.swap = True
+            elif windowBytes < MIN_WINDOW_BYTES:
+                if pool.noteStrike(state.entry) >= STRIKE_LIMIT:
+                    state.swap = True
+            else:
+                pool.clearStrikes(state.entry)
+
     async def _supervise(self, writer: FileWriter) -> None:
         recordFile = None
         if self.canUseRangeRequests:
@@ -291,6 +412,7 @@ class HttpTaskStep(TaskStep):
                 else:
                     self.progress = 0
 
+                self._evalProxyWindows()
                 self._autoSpeedUp()
                 await asyncio.sleep(1)
         except CancelledError:
@@ -305,231 +427,291 @@ class HttpTaskStep(TaskStep):
     async def _runSubworker(self, subworker: HttpSubworker, writer: FileWriter) -> None:
         if self.canUseRangeRequests and self.fileSize == SpecialFileSize.UNKNOWN:
             badRangeCount = 0
-            while True:
-                client = buildClient(
-                    emulation=self._emulation,
-                    headers=self.headers or None,
-                    userAgent=self.userAgent or None,
-                    sourceUserAgent=self._sourceUa,
-                    readTimeout=STREAM_READ_TIMEOUT,
-                )
-                try:
-                    httpPos = self.httpByteOffset + subworker.position
-                    headers = {"range": f"bytes={httpPos}-", "accept-encoding": "identity"}
-                    response = await client.get(self._effectiveUrl, headers=headers)
+            state = self._bindProxy(subworker)
+            if state is None and self._proxyPool is not None:
+                return
+            completed = False
+            try:
+                while True:
+                    if state is not None and state.swap:
+                        self._performProxySwap(subworker, state)
+                    client = buildClient(
+                        emulation=self._emulation,
+                        headers=self.headers or None,
+                        userAgent=self.userAgent or None,
+                        sourceUserAgent=self._sourceUa,
+                        readTimeout=STREAM_READ_TIMEOUT,
+                        proxyUrl=state.entry.url if state is not None else None,
+                    )
+                    attemptBytes = 0
+                    gotResponse = False
                     try:
-                        status = response.status.as_int()
-                        if status in PERMANENT_STATUS or response.headers.contains_key("cf-mitigated"):
-                            raise PermanentDownloadError(status)
-                        if status == 200:
-                            if not subworker.receivedBytes:
-                                raise RangeNotSupportedError()
-                            badRangeCount += 1
-                            if badRangeCount >= MAX_BAD_RANGE_RESPONSES:
-                                raise TaskError("服务器返回了异常的范围响应")
-                            raise Exception("范围请求返回异常响应，状态码：200")
-                        if status != 206:
-                            raise Exception(f"服务器拒绝了范围请求，状态码：{status}")
-                        badRangeCount = 0
-                        async for chunk in response.stream():
-                            # 服务器发送 HTTP trailer 时，wreq 在流末尾以 HeaderMap 交出
-                            if isinstance(chunk, HeaderMap) or not chunk:
-                                continue
-                            await writer.write(subworker.position, chunk)
-                            subworker.receivedBytes += len(chunk)
-                            self._reportSpeed(len(chunk))
-                            await self._waitForSpeedLimit()
-                    finally:
-                        response.close()
-                    return
-                except CancelledError:
-                    raise
-                except (PermanentDownloadError, RangeNotSupportedError, TaskError):
-                    raise
-                except Exception as e:
-                    if isinstance(e, OSError) and e.errno in FATAL_IO_ERRNO:
+                        httpPos = self.httpByteOffset + subworker.position
+                        headers = {"range": f"bytes={httpPos}-", "accept-encoding": "identity"}
+                        response = await client.get(self._effectiveUrl, headers=headers)
+                        gotResponse = True
+                        try:
+                            status = response.status.as_int()
+                            if status in PERMANENT_STATUS or response.headers.contains_key("cf-mitigated"):
+                                raise PermanentDownloadError(status)
+                            if status == 200:
+                                if not subworker.receivedBytes:
+                                    raise RangeNotSupportedError()
+                                badRangeCount += 1
+                                if badRangeCount >= MAX_BAD_RANGE_RESPONSES:
+                                    raise TaskError("服务器返回了异常的范围响应")
+                                raise Exception("范围请求返回异常响应，状态码：200")
+                            if status != 206:
+                                raise Exception(f"服务器拒绝了范围请求，状态码：{status}")
+                            badRangeCount = 0
+                            streamDone = True
+                            async for chunk in response.stream():
+                                # 服务器发送 HTTP trailer 时，wreq 在流末尾以 HeaderMap 交出
+                                if isinstance(chunk, HeaderMap) or not chunk:
+                                    continue
+                                await writer.write(subworker.position, chunk)
+                                subworker.receivedBytes += len(chunk)
+                                attemptBytes += len(chunk)
+                                self._reportSpeed(len(chunk))
+                                await self._waitForSpeedLimit()
+                                if state is not None and state.swap:
+                                    streamDone = False
+                                    break
+                        finally:
+                            response.close()
+                        if streamDone:
+                            completed = True
+                            break
+                    except CancelledError:
                         raise
-                    logger.opt(exception=e).error("下载分片失败，将在 5 秒后重试 {}", self.outputPath)
-                    await asyncio.sleep(5)
-                finally:
-                    client.close()
+                    except (PermanentDownloadError, RangeNotSupportedError, TaskError):
+                        raise
+                    except Exception as e:
+                        if isinstance(e, OSError) and e.errno in FATAL_IO_ERRNO:
+                            raise
+                        if state is not None:
+                            await self._rotateProxy(subworker, state, attemptBytes > 0 or gotResponse)
+                        else:
+                            logger.opt(exception=e).error("下载分片失败，将在 5 秒后重试 {}", self.outputPath)
+                            await asyncio.sleep(5)
+                    finally:
+                        client.close()
+            finally:
+                self._releaseProxy(subworker, state, completed)
 
         elif not self.canUseRangeRequests:
-            while True:
-                client = buildClient(
-                    emulation=self._emulation,
-                    headers=self.headers or None,
-                    userAgent=self.userAgent or None,
-                    sourceUserAgent=self._sourceUa,
-                    readTimeout=STREAM_READ_TIMEOUT,
-                )
-                try:
-                    response = await client.get(self._effectiveUrl)
+            state = self._bindProxy(subworker)
+            if state is None and self._proxyPool is not None:
+                return
+            # 非 Range 流无法中途换代理续传，不参与窗口监控
+            if state is not None:
+                state.windowed = False
+            completed = False
+            try:
+                while True:
+                    client = buildClient(
+                        emulation=self._emulation,
+                        headers=self.headers or None,
+                        userAgent=self.userAgent or None,
+                        sourceUserAgent=self._sourceUa,
+                        readTimeout=STREAM_READ_TIMEOUT,
+                        proxyUrl=state.entry.url if state is not None else None,
+                    )
+                    attemptBytes = 0
+                    gotResponse = False
                     try:
-                        status = response.status.as_int()
-                        if status in PERMANENT_STATUS or response.headers.contains_key("cf-mitigated"):
-                            raise PermanentDownloadError(status)
-                        if status != 200:
-                            raise Exception(f"服务器返回了异常状态码：{status}")
-                        await writer.truncate(0)
-                        subworker.receivedBytes = 0
-                        async for chunk in response.stream():
-                            if isinstance(chunk, HeaderMap) or not chunk:
-                                continue
-                            await writer.write(subworker.receivedBytes, chunk)
-                            subworker.receivedBytes += len(chunk)
-                            self._reportSpeed(len(chunk))
-                            await self._waitForSpeedLimit()
-                            if self.isFinishing:
-                                break
-                    finally:
-                        response.close()
-                    await writer.truncate(subworker.receivedBytes)
-                    return
-                except CancelledError:
-                    raise
-                except PermanentDownloadError:
-                    raise
-                except Exception as e:
-                    if isinstance(e, OSError) and e.errno in FATAL_IO_ERRNO:
+                        response = await client.get(self._effectiveUrl)
+                        gotResponse = True
+                        try:
+                            status = response.status.as_int()
+                            if status in PERMANENT_STATUS or response.headers.contains_key("cf-mitigated"):
+                                raise PermanentDownloadError(status)
+                            if status != 200:
+                                raise Exception(f"服务器返回了异常状态码：{status}")
+                            await writer.truncate(0)
+                            subworker.receivedBytes = 0
+                            async for chunk in response.stream():
+                                if isinstance(chunk, HeaderMap) or not chunk:
+                                    continue
+                                await writer.write(subworker.receivedBytes, chunk)
+                                subworker.receivedBytes += len(chunk)
+                                attemptBytes += len(chunk)
+                                self._reportSpeed(len(chunk))
+                                await self._waitForSpeedLimit()
+                                if self.isFinishing:
+                                    break
+                        finally:
+                            response.close()
+                        await writer.truncate(subworker.receivedBytes)
+                        completed = True
+                        break
+                    except CancelledError:
                         raise
-                    if self.isFinishing:
-                        await writer.truncate(subworker.receivedBytes)
-                        return
-                    if subworker.receivedBytes > 0:
-                        await writer.truncate(subworker.receivedBytes)
-                        raise TaskError("连接已中断，已下载的内容已保留（{detail}）", detail=str(e) or type(e).__name__) from e
-                    logger.opt(exception=e).error("下载分片失败，将在 5 秒后重试 {}", self.outputPath)
-                    await asyncio.sleep(5)
-                finally:
-                    client.close()
+                    except PermanentDownloadError:
+                        raise
+                    except Exception as e:
+                        if isinstance(e, OSError) and e.errno in FATAL_IO_ERRNO:
+                            raise
+                        if self.isFinishing:
+                            await writer.truncate(subworker.receivedBytes)
+                            completed = True
+                            break
+                        if subworker.receivedBytes > 0:
+                            await writer.truncate(subworker.receivedBytes)
+                            raise TaskError("连接已中断，已下载的内容已保留（{detail}）", detail=str(e) or type(e).__name__) from e
+                        if state is not None:
+                            # 收到了响应说明代理本身工作正常（状态码异常是服务器行为），中性归还
+                            await self._rotateProxy(subworker, state, gotResponse)
+                        else:
+                            logger.opt(exception=e).error("下载分片失败，将在 5 秒后重试 {}", self.outputPath)
+                            await asyncio.sleep(5)
+                    finally:
+                        client.close()
+            finally:
+                self._releaseProxy(subworker, state, completed)
 
         else:
             badRangeCount = 0
-            while True:
-                # 已被左侧分片并入
-                if subworker not in self.subworkers:
-                    return
-                while subworker.end < subworker.position and (right := self._emptyRightOf(subworker)):
-                    subworker.end = right.end
-                    self.subworkers.remove(right)
-                if subworker.position > subworker.end:
-                    break
-                client = buildClient(
-                    emulation=self._emulation,
-                    headers=self.headers or None,
-                    userAgent=self.userAgent or None,
-                    sourceUserAgent=self._sourceUa,
-                    readTimeout=STREAM_READ_TIMEOUT,
-                )
-                try:
-                    # https://github.com/XiaoYouChR/Ghost-Downloader-3/issues/888
-                    shouldConfirmFileSize = isinstance(self.task, HttpTask) and self.subworkers == [subworker] and subworker.position == 0
-                    httpPos = self.httpByteOffset + subworker.position
-                    # 请求至 Step 末尾，以便直接并入右侧分片
-                    httpEnd = self.httpByteOffset + self.fileSize - 1
-                    headers = {"accept-encoding": "identity"}
-                    if not shouldConfirmFileSize:
-                        headers["range"] = f"bytes={httpPos}-{httpEnd}"
-                    response = await client.get(self._effectiveUrl, headers=headers)
-                    try:
-                        # 请求在途时可能已被左侧并入，先于状态码检查直接丢弃响应
-                        if subworker not in self.subworkers:
-                            return
-                        status = response.status.as_int()
-                        if status in PERMANENT_STATUS or response.headers.contains_key("cf-mitigated"):
-                            raise PermanentDownloadError(status)
-                        if shouldConfirmFileSize:
-                            if status != 200:
-                                raise Exception(f"服务器返回了异常状态码：{status}")
-                            length = bytes(response.headers.get("content-length") or b"")
-                            if length.isdigit():
-                                self.fileSize = self.task.fileSize = int(length)
-                                if self.fileSize == 0:
-                                    await writer.truncate(0)
-                                    return
-                                subworker.end = self.fileSize - 1
-                                await writer.truncate(self.fileSize)
-                            else:
-                                # 缺少 Content-Length 时无法校验 Range
-                                self.canUseRangeRequests = False
-                                self.fileSize = self.task.fileSize = SpecialFileSize.UNKNOWN
-                                subworker.end = sys.maxsize
-                        else:
-                            total = self.fileSize if isinstance(self.task, HttpTask) else None
-                            if status == 206 and matchRange(bytes(response.headers.get("content-range") or b""), httpPos, httpEnd, total):
-                                self._isRangeConfirmed = True
-                                badRangeCount = 0
-                            elif status in {200, 206}:
-                                if not subworker.receivedBytes and self.subworkers[0] is not subworker:
-                                    raise Exception(f"范围请求返回异常响应，状态码：{status}")
-                                # 已证实 206、局部区间下载，或已有进度时仅收到 200 -> 绝不清盘，重试满上限后保进度报错
-                                if self._isRangeConfirmed or self.httpByteOffset > 0 or (
-                                    status == 200 and any(sw.receivedBytes > 0 for sw in self.subworkers)
-                                ):
-                                    badRangeCount += 1
-                                    if badRangeCount >= MAX_BAD_RANGE_RESPONSES:
-                                        raise TaskError("服务器返回了异常的范围响应")
-                                    raise Exception(f"范围请求返回异常响应，状态码：{status}")
-                                raise RangeNotSupportedError()
-                            else:
-                                raise Exception(f"服务器拒绝了范围请求，状态码：{status}")
-                        self._effectiveUrl = str(response.url)
-                        if len(self.subworkers) == 1 and self.canUseRangeRequests:
-                            for newSw in self._splitSlowest(self.subworkerCount):
-                                self._taskGroup.create_task(self._runSubworker(newSw, writer))
-                        async for chunk in response.stream():
-                            if isinstance(chunk, HeaderMap) or not chunk:
-                                continue
-                            if subworker not in self.subworkers:
-                                return
-                            while subworker.end < subworker.position + len(chunk) and (right := self._emptyRightOf(subworker)):
-                                subworker.end = right.end
-                                self.subworkers.remove(right)
-                            remaining = subworker.end - subworker.position + 1
-                            if remaining <= 0:
-                                break
-                            view = memoryview(chunk)[:remaining] if len(chunk) > remaining else chunk
-                            await writer.write(subworker.position, view)
-                            if subworker not in self.subworkers:
-                                return
-                            subworker.receivedBytes += len(view)
-                            self._reportSpeed(len(view))
-                            await self._waitForSpeedLimit()
-                            if subworker.position > subworker.end or self.isFinishing:
-                                break
-                    finally:
-                        response.close()
-
-                    if not self.canUseRangeRequests:
-                        await writer.truncate(subworker.position)
+            state = self._bindProxy(subworker)
+            if state is None and self._proxyPool is not None:
+                return
+            try:
+                while True:
+                    # 已被左侧分片并入
+                    if subworker not in self.subworkers:
                         return
+                    while subworker.end < subworker.position and (right := self._emptyRightOf(subworker)):
+                        subworker.end = right.end
+                        self.subworkers.remove(right)
                     if subworker.position > subworker.end:
-                        subworker.receivedBytes = subworker.end - subworker.start + 1
+                        break
+                    if state is not None and state.swap:
+                        self._performProxySwap(subworker, state)
+                    client = buildClient(
+                        emulation=self._emulation,
+                        headers=self.headers or None,
+                        userAgent=self.userAgent or None,
+                        sourceUserAgent=self._sourceUa,
+                        readTimeout=STREAM_READ_TIMEOUT,
+                        proxyUrl=state.entry.url if state is not None else None,
+                    )
+                    attemptBytes = 0
+                    gotResponse = False
+                    try:
+                        # https://github.com/XiaoYouChR/Ghost-Downloader-3/issues/888
+                        shouldConfirmFileSize = isinstance(self.task, HttpTask) and self.subworkers == [subworker] and subworker.position == 0
+                        httpPos = self.httpByteOffset + subworker.position
+                        # 请求至 Step 末尾，以便直接并入右侧分片
+                        httpEnd = self.httpByteOffset + self.fileSize - 1
+                        headers = {"accept-encoding": "identity"}
+                        if not shouldConfirmFileSize:
+                            headers["range"] = f"bytes={httpPos}-{httpEnd}"
+                        response = await client.get(self._effectiveUrl, headers=headers)
+                        gotResponse = True
+                        try:
+                            # 请求在途时可能已被左侧并入，先于状态码检查直接丢弃响应
+                            if subworker not in self.subworkers:
+                                return
+                            status = response.status.as_int()
+                            if status in PERMANENT_STATUS or response.headers.contains_key("cf-mitigated"):
+                                raise PermanentDownloadError(status)
+                            if shouldConfirmFileSize:
+                                if status != 200:
+                                    raise Exception(f"服务器返回了异常状态码：{status}")
+                                length = bytes(response.headers.get("content-length") or b"")
+                                if length.isdigit():
+                                    self.fileSize = self.task.fileSize = int(length)
+                                    if self.fileSize == 0:
+                                        await writer.truncate(0)
+                                        return
+                                    subworker.end = self.fileSize - 1
+                                    await writer.truncate(self.fileSize)
+                                else:
+                                    # 缺少 Content-Length 时无法校验 Range
+                                    self.canUseRangeRequests = False
+                                    self.fileSize = self.task.fileSize = SpecialFileSize.UNKNOWN
+                                    subworker.end = sys.maxsize
+                            else:
+                                total = self.fileSize if isinstance(self.task, HttpTask) else None
+                                if status == 206 and matchRange(bytes(response.headers.get("content-range") or b""), httpPos, httpEnd, total):
+                                    self._isRangeConfirmed = True
+                                    badRangeCount = 0
+                                elif status in {200, 206}:
+                                    if not subworker.receivedBytes and self.subworkers[0] is not subworker:
+                                        raise Exception(f"范围请求返回异常响应，状态码：{status}")
+                                    # 已证实 206、局部区间下载，或已有进度时仅收到 200 -> 绝不清盘，重试满上限后保进度报错
+                                    if self._isRangeConfirmed or self.httpByteOffset > 0 or (
+                                        status == 200 and any(sw.receivedBytes > 0 for sw in self.subworkers)
+                                    ):
+                                        badRangeCount += 1
+                                        if badRangeCount >= MAX_BAD_RANGE_RESPONSES:
+                                            raise TaskError("服务器返回了异常的范围响应")
+                                        raise Exception(f"范围请求返回异常响应，状态码：{status}")
+                                    raise RangeNotSupportedError()
+                                else:
+                                    raise Exception(f"服务器拒绝了范围请求，状态码：{status}")
+                            self._effectiveUrl = str(response.url)
+                            if len(self.subworkers) == 1 and self.canUseRangeRequests:
+                                for newSw in self._splitSlowest(self._poolAdjustedCount(self.subworkerCount)):
+                                    self._taskGroup.create_task(self._runSubworker(newSw, writer))
+                            async for chunk in response.stream():
+                                if isinstance(chunk, HeaderMap) or not chunk:
+                                    continue
+                                if subworker not in self.subworkers:
+                                    return
+                                while subworker.end < subworker.position + len(chunk) and (right := self._emptyRightOf(subworker)):
+                                    subworker.end = right.end
+                                    self.subworkers.remove(right)
+                                remaining = subworker.end - subworker.position + 1
+                                if remaining <= 0:
+                                    break
+                                view = memoryview(chunk)[:remaining] if len(chunk) > remaining else chunk
+                                await writer.write(subworker.position, view)
+                                if subworker not in self.subworkers:
+                                    return
+                                subworker.receivedBytes += len(view)
+                                attemptBytes += len(view)
+                                self._reportSpeed(len(view))
+                                await self._waitForSpeedLimit()
+                                if subworker.position > subworker.end or self.isFinishing or (state is not None and state.swap):
+                                    break
+                        finally:
+                            response.close()
 
-                except CancelledError:
-                    raise
-                except (PermanentDownloadError, RangeNotSupportedError, TaskError):
-                    raise
-                except Exception as e:
-                    if isinstance(e, OSError) and e.errno in FATAL_IO_ERRNO:
-                        raise
-                    if self.isFinishing and not self.canUseRangeRequests:
-                        await writer.truncate(subworker.position)
-                        return
-                    if not self.canUseRangeRequests:
-                        if subworker.receivedBytes > 0:
+                        if not self.canUseRangeRequests:
                             await writer.truncate(subworker.position)
-                            raise TaskError("连接已中断，已下载的内容已保留（{detail}）", detail=str(e) or type(e).__name__) from e
-                        raise RangeNotSupportedError() from e
-                    # 服务器限流时仅拒绝新连接，尚未收到数据的分片留待左侧分片并入
-                    if not subworker.receivedBytes and self.subworkers[0] is not subworker:
-                        logger.info("分片请求失败，留待左侧分片并入 {}: {}", self.outputPath, e)
-                        return
-                    logger.opt(exception=e).error("下载分片失败，将在 5 秒后重试 {}", self.outputPath)
-                    await asyncio.sleep(5)
-                finally:
-                    client.close()
+                            return
+                        if subworker.position > subworker.end:
+                            subworker.receivedBytes = subworker.end - subworker.start + 1
+
+                    except CancelledError:
+                        raise
+                    except (PermanentDownloadError, RangeNotSupportedError, TaskError):
+                        raise
+                    except Exception as e:
+                        if isinstance(e, OSError) and e.errno in FATAL_IO_ERRNO:
+                            raise
+                        if self.isFinishing and not self.canUseRangeRequests:
+                            await writer.truncate(subworker.position)
+                            return
+                        if not self.canUseRangeRequests:
+                            if subworker.receivedBytes > 0:
+                                await writer.truncate(subworker.position)
+                                raise TaskError("连接已中断，已下载的内容已保留（{detail}）", detail=str(e) or type(e).__name__) from e
+                            raise RangeNotSupportedError() from e
+                        # 服务器限流时仅拒绝新连接，尚未收到数据的分片留待左侧分片并入
+                        if not subworker.receivedBytes and self.subworkers[0] is not subworker:
+                            logger.info("分片请求失败，留待左侧分片并入 {}: {}", self.outputPath, e)
+                            return
+                        if state is not None:
+                            await self._rotateProxy(subworker, state, attemptBytes > 0 or gotResponse)
+                        else:
+                            logger.opt(exception=e).error("下载分片失败，将在 5 秒后重试 {}", self.outputPath)
+                            await asyncio.sleep(5)
+                    finally:
+                        client.close()
+            finally:
+                self._releaseProxy(subworker, state, subworker.position > subworker.end)
 
             self._reassignSubworker()
 
@@ -552,9 +734,13 @@ class HttpTaskStep(TaskStep):
         self._emulation = toEmulation(profile, self._sourceUa)
         self._effectiveUrl = self.url
         self.isFinishing = False
+        self._proxyPool = getProxyPool() if self.task.packId == "http" else None
+        self._swProxyState = {}
 
         self.subworkers = self._loadRecord() if self.canUseRangeRequests else []
         isResuming = bool(self.subworkers)
+        if self._proxyPool is not None and not isResuming:
+            self._proxyPool.reset_for_new_task()
         if not isResuming:
             self._deleteRecord()
             self.subworkers = self._buildSubworkers()
@@ -578,7 +764,7 @@ class HttpTaskStep(TaskStep):
                                 for subworker in list(self.subworkers):
                                     self._taskGroup.create_task(self._runSubworker(subworker, writer))
                                 if isResuming:
-                                    for newSw in self._splitSlowest(self.subworkerCount - len(self.subworkers) + 1):
+                                    for newSw in self._splitSlowest(self._poolAdjustedCount(self.subworkerCount - len(self.subworkers) + 1)):
                                         self._taskGroup.create_task(self._runSubworker(newSw, writer))
                         finally:
                             if not supervisor.done():

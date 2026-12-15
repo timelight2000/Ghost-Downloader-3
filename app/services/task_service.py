@@ -316,6 +316,7 @@ class TaskService:
 
         cfg.maxTaskNum.valueChanged.connect(self._rebalance)
         cfg.shouldRemoveMissingTasks.valueChanged.connect(self._onShouldRemoveMissingTasksChanged)
+        cfg.proxyPoolEnabled.valueChanged.connect(self._onProxyPoolToggled)
 
     @property
     def tasks(self) -> list[Task]:
@@ -553,6 +554,7 @@ class TaskService:
     def stop(self) -> None:
         cfg.maxTaskNum.valueChanged.disconnect(self._rebalance)
         cfg.shouldRemoveMissingTasks.valueChanged.disconnect(self._onShouldRemoveMissingTasksChanged)
+        cfg.proxyPoolEnabled.valueChanged.disconnect(self._onProxyPoolToggled)
 
     def waitingOrder(self) -> list[str]:
         return self._queue.waitingOrder()
@@ -659,8 +661,15 @@ class TaskService:
                 self._queue.wait(taskId)
         self._pump()
 
+    def _effectiveMaxTaskNum(self) -> int:
+        # 代理池开启时全应用只跑一个下载任务（做种不受影响）；只限新派发，不强杀运行中任务
+        return 1 if cfg.proxyPoolEnabled.value else cfg.maxTaskNum.value
+
+    def _onProxyPoolToggled(self, *_args) -> None:
+        self._pump()
+
     def _pump(self) -> None:
-        while self._queue.runningCount() < cfg.maxTaskNum.value:
+        while self._queue.runningCount() < self._effectiveMaxTaskNum():
             taskId = self._queue.nextWaiting()
             if taskId is None:
                 break

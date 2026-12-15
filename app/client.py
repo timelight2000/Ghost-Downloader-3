@@ -135,6 +135,7 @@ def buildClient(
     timeout: int | None = None,
     readTimeout: int | None = None,
     shouldVerifySsl: bool | None = None,
+    proxyUrl: str | None = ...,
 ) -> Client:
     if emulation is ...:
         emulation = toEmulation("")
@@ -148,7 +149,8 @@ def buildClient(
     if cfg.shouldUseSystemDns.value:
         config["dns_options"] = DnsOptions(system_dns=True)
 
-    url = proxy()
+    # 显式传入 proxyUrl 时覆盖全局代理设置（代理池按连接绑定代理）
+    url = proxy() if proxyUrl is ... else proxyUrl
     if url:
         config["proxies"] = [Proxy.all(url)]
     else:
