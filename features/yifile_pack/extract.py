@@ -2,22 +2,25 @@ from __future__ import annotations
 
 import asyncio
 import re
+import shutil
+import sys
 import time
 from dataclasses import dataclass
 from typing import Callable
 from urllib.parse import unquote, urlencode, urlparse
 
 from loguru import logger
-from wreq import Method
 
-from app.client import buildClient, toEmulation
 from app.config.cfg import YIFILE_UA
-from app.models.task import TaskError
 
 YIFILE_ORIGIN = "https://www.yifile.com"
 YIFILE_SHARE_RE = re.compile(r"(?:https?://)?(?:www\.)?yifile\.com/f/([A-Za-z0-9_-]+)")
 # 每个出口 IP 的验证码提交只试 3 次；yifile 对标记 IP 的提交一律拒（NO|1），重试无意义
 MAX_CAPTCHA_ATTEMPTS = 3
+# 分享页/验证码/下载确认走 curl 子进程：Cloudflare 会按 TLS/HTTP2 指纹拦 wreq 的
+# ajax POST（403 csrf_failed），实测 curl 指纹可通过（与参考工具链一致）。
+# 直链下载仍走 wreq（CDN 对 curl 与 wreq 一视同仁，且下载需要 app 的代理池能力）。
+REQUEST_TIMEOUT = 30
 
 
 class ExtractError(Exception):
@@ -99,36 +102,62 @@ def _parseSize(text: str) -> int:
     return int(v * {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3}[unit])
 
 
-def _buildClient(cookie: str):
-    headers = {"cookie": cookie} if cookie else None
-    return buildClient(
-        emulation=toEmulation("raw"),
-        headers=headers,
-        userAgent=YIFILE_UA,
-        timeout=30,
-    )
+def _findCurl() -> str:
+    path = shutil.which("curl") or (shutil.which("curl.exe") if sys.platform == "win32" else None)
+    if not path:
+        raise ExtractError("other", "本机未找到 curl，无法请求 YiFile 分享页")
+    return path
 
 
-async def _request(client, method: Method, url: str, headers: dict | None = None,
-                   body: bytes | None = None) -> tuple[int, bytes]:
-    kwargs: dict = {}
-    if headers:
-        kwargs["headers"] = headers
-    if body is not None:
-        kwargs["body"] = body
-    response = await client.request(method, url, **kwargs)
+async def _request(cookie: str, url: str, referer: str | None = None,
+                   csrfToken: str | None = None, data: str | None = None) -> tuple[int, bytes]:
+    """curl 子进程请求，返回 (状态码, 正文)。curl 自身失败返回 (0, b"")。"""
+    cmd = [_findCurl(), "-s", "--connect-timeout", "15", "--max-time", str(REQUEST_TIMEOUT),
+           "-A", YIFILE_UA]
+    if sys.platform == "win32":
+        # curl 在 Windows 上默认校验证书吊销（CRL），yifile 链路的吊销检查偶发超时
+        cmd.append("--ssl-no-revoke")
+    if cookie:
+        cmd += ["-b", cookie]
+    cmd += ["-D", "-"]
+    if referer:
+        cmd += ["-H", f"Referer: {referer}"]
+    if csrfToken:
+        cmd += ["-H", f"X-CSRF-Token: {csrfToken}"]
+    if data is not None:
+        cmd += ["-X", "POST", "--data", data]
+    cmd.append(url)
+
     try:
-        status = response.status.as_int()
-        data = bytes(await response.bytes())
-        return status, data
-    finally:
-        response.close()
+        process = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+    except OSError as e:
+        raise ExtractError("network", f"请求失败: {e!r}") from e
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=REQUEST_TIMEOUT + 15)
+    except asyncio.TimeoutError:
+        process.kill()
+        raise ExtractError("network", "请求超时") from None
+    if process.returncode != 0:
+        # curl 自身失败（SSL/连接/超时）时 stdout 可能是代理的桩响应，一律按失败处理
+        return 0, b""
+
+    raw = stdout or b""
+    sep = raw.find(b"\r\n\r\n")
+    if sep < 0:
+        sep = raw.find(b"\n\n")
+    head_b, body = (raw[:sep], raw[sep + 4:]) if sep >= 0 else (b"", raw)
+    m = re.match(r"HTTP/\S+\s+(\d+)", head_b.decode("utf-8", "replace"))
+    return (int(m.group(1)) if m else 0), body
 
 
-async def getSharePage(client, key: str) -> str:
+async def getSharePage(cookie: str, key: str) -> str:
     status, body = 0, b""
     for _ in range(3):  # 弱网络正文易空，同出口重试
-        status, body = await _request(client, Method.GET, f"{YIFILE_ORIGIN}/f/{key}")
+        status, body = await _request(cookie, f"{YIFILE_ORIGIN}/f/{key}")
         if status == 200 and len(body) >= 512:
             break
         await asyncio.sleep(0.5)
@@ -142,14 +171,14 @@ async def getSharePage(client, key: str) -> str:
     return html
 
 
-async def getCaptcha(client, key: str) -> bytes:
+async def getCaptcha(cookie: str, key: str) -> bytes:
     t = str(int(time.time() * 1000))
     status = 0
     for _ in range(3):
         status, body = await _request(
-            client, Method.GET,
+            cookie,
             f"{YIFILE_ORIGIN}/includes/imgcode.inc.php?verycode_type=2&t={t}",
-            headers={"referer": f"{YIFILE_ORIGIN}/f/{key}"},
+            referer=f"{YIFILE_ORIGIN}/f/{key}",
         )
         i = body.find(b"\x89PNG")  # 允许正文前带垃圾（代理双重封装）
         if i >= 0:
@@ -159,17 +188,14 @@ async def getCaptcha(client, key: str) -> bytes:
     raise ExtractError("captcha", f"验证码图片获取失败（HTTP {status}，重试 3 次）")
 
 
-async def postDownload(client, info: dict, verycode: str) -> str:
+async def postDownload(cookie: str, info: dict, verycode: str) -> str:
     data = urlencode({"action": "yifile_down", "file_key": info["key"],
                       "csrf": info["csrf"], "verycode": verycode})
     status, body = await _request(
-        client, Method.POST, f"{YIFILE_ORIGIN}/ajax.php",
-        headers={
-            "content-type": "application/x-www-form-urlencoded",
-            "x-csrf-token": info["csrf"],
-            "referer": f"{YIFILE_ORIGIN}/f/{info['key']}",
-        },
-        body=data.encode(),
+        cookie, f"{YIFILE_ORIGIN}/ajax.php",
+        referer=f"{YIFILE_ORIGIN}/f/{info['key']}",
+        csrfToken=info["csrf"],
+        data=data,
     )
     text = body.decode("utf-8", "replace").strip()
     if status == 401 or "请先登录" in text or "login" in text.lower():
@@ -190,38 +216,34 @@ async def extract(shareUrl: str, cookie: str,
     if parsed is None:
         raise ExtractError("other", "不是 YiFile 分享链接")
     key, password = parsed
-    client = _buildClient(cookie)
-    try:
-        html = await getSharePage(client, key)
-        info = parseSharePage(html)
+    html = await getSharePage(cookie, key)
+    info = parseSharePage(html)
 
-        base = ""
-        if info["hasCaptcha"]:
-            for attempt in range(1, MAX_CAPTCHA_ATTEMPTS + 1):
-                png = await getCaptcha(client, key)
-                if captchaFn is None:
-                    raise ExtractError("aborted", "该分享需要验证码，但当前环境不支持验证码输入")
-                code = captchaFn(png)
-                if code is None:
-                    raise ExtractError("aborted", "用户放弃输入验证码")
-                text = await postDownload(client, info, code.strip())
-                if text.startswith("true|"):
-                    base = text[5:]
-                    logger.info("YiFile 验证码通过（第 {} 次）", attempt)
-                    break
-                logger.warning("YiFile 验证码未通过 ({}/{}), 响应: {!r}", attempt, MAX_CAPTCHA_ATTEMPTS, text[:50])
-                if attempt == MAX_CAPTCHA_ATTEMPTS:
-                    raise ExtractError("captcha", "验证码未通过——该出口 IP 可能被 YiFile 限流，请稍后重试")
-        else:
-            # 无验证码表单：页面上已带直链（VIP/credit/免验证分享）
-            m = re.search(r'href="([^"]*(?:dl3\.yifile\.com|/down(?:-v2)?\.html)[^"]*)"', html)
-            if not m:
-                raise ExtractError("other", "页面既无验证码表单也无现成下载链接（结构可能已变化）")
-            base = m.group(1)
+    base = ""
+    if info["hasCaptcha"]:
+        for attempt in range(1, MAX_CAPTCHA_ATTEMPTS + 1):
+            png = await getCaptcha(cookie, key)
+            if captchaFn is None:
+                raise ExtractError("aborted", "该分享需要验证码，但当前环境不支持验证码输入")
+            code = captchaFn(png)
+            if code is None:
+                raise ExtractError("aborted", "用户放弃输入验证码")
+            text = await postDownload(cookie, info, code.strip())
+            if text.startswith("true|"):
+                base = text[5:]
+                logger.info("YiFile 验证码通过（第 {} 次）", attempt)
+                break
+            logger.warning("YiFile 验证码未通过 ({}/{}), 响应: {!r}", attempt, MAX_CAPTCHA_ATTEMPTS, text[:50])
+            if attempt == MAX_CAPTCHA_ATTEMPTS:
+                raise ExtractError("captcha", "验证码未通过——该出口 IP 可能被 YiFile 限流，请稍后重试")
+    else:
+        # 无验证码表单：页面上已带直链（VIP/credit/免验证分享）
+        m = re.search(r'href="([^"]*(?:dl3\.yifile\.com|/down(?:-v2)?\.html)[^"]*)"', html)
+        if not m:
+            raise ExtractError("other", "页面既无验证码表单也无现成下载链接（结构可能已变化）")
+        base = m.group(1)
 
-        dl3 = extractLink(base)
-        name = info["name"] or unquote(urlparse(dl3).path.split("/")[-1]) or f"yifile_{key}"
-        return ExtractResult(dl3=dl3, name=name, size=info["size"],
-                             encrypted=info["encrypted"], password=password)
-    finally:
-        client.close()
+    dl3 = extractLink(base)
+    name = info["name"] or unquote(urlparse(dl3).path.split("/")[-1]) or f"yifile_{key}"
+    return ExtractResult(dl3=dl3, name=name, size=info["size"],
+                         encrypted=info["encrypted"], password=password)
