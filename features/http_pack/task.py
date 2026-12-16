@@ -25,6 +25,9 @@ from .proxy_pool import (
 
 STREAM_READ_TIMEOUT = 30
 MAX_BAD_RANGE_RESPONSES = 3
+# 确认文件大小阶段：200 的 content-length 与探测值不符且小于此值，判定为 CDN
+# "出口 IP 冷却"错误页（如 YiFile 的 592 字节冷却页）；不小于此值视为服务端文件已更新
+SMALL_DRIFT_MAX = 1024 * 1024
 PERMANENT_STATUS = frozenset({400, 401, 403, 404, 405, 410, 451})
 FATAL_IO_ERRNO = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EIO})
 
@@ -620,7 +623,12 @@ class HttpTaskStep(TaskStep):
                                     raise Exception(f"服务器返回了异常状态码：{status}")
                                 length = bytes(response.headers.get("content-length") or b"")
                                 if length.isdigit():
-                                    self.fileSize = self.task.fileSize = int(length)
+                                    serverSize = int(length)
+                                    # 与探测大小不符的极小响应通常是冷却错误页：不信任，换代理重试
+                                    if 0 < serverSize < SMALL_DRIFT_MAX and self.fileSize > 0 and serverSize != self.fileSize:
+                                        raise Exception(
+                                            f"服务器返回了 {serverSize} 字节的响应，与探测的 {self.fileSize} 字节不符，疑似冷却错误页")
+                                    self.fileSize = self.task.fileSize = serverSize
                                     if self.fileSize == 0:
                                         await writer.truncate(0)
                                         return

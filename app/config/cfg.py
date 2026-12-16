@@ -222,6 +222,19 @@ class HeadersPresetListValidator(ConfigValidator):
         return presets or [{"name": N("Presets", "默认"), "headers": dict(BASE_HEADERS)}]
 
 
+# YiFile CDN 按出口 IP 限速/冷却，且不识别默认浏览器仿真身份：
+# 固定朴素 Chrome UA + raw profile（等价 curl -A），实测可用
+YIFILE_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+             "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+BUILTIN_YIFILE_PRESET = {
+    "name": N("Presets", "YiFile 客户端"),
+    "clientProfile": "raw",
+    "userAgent": YIFILE_UA,
+    "hosts": ["*.yifile.com"],
+    "isEnabled": True,
+}
+
+
 class Config(QConfig):
 
     # 覆盖 QConfig.themeMode，让 QConfig.load() 自动用正确的 key 和 default
@@ -354,10 +367,17 @@ class Config(QConfig):
     )
     identityPresets = ConfigItem(
         "Network", "IdentityPresets",
-        [{"name": N("Presets", "百度网盘客户端"), "clientProfile": "raw",
-          "userAgent": "pan.baidu.com", "hosts": ["*.pcs.baidu.com"],
-          "isEnabled": True}],
+        [
+            {"name": N("Presets", "百度网盘客户端"), "clientProfile": "raw",
+             "userAgent": "pan.baidu.com", "hosts": ["*.pcs.baidu.com"],
+             "isEnabled": True},
+            dict(BUILTIN_YIFILE_PRESET),
+        ],
         IdentityPresetListValidator(), JsonConfigSerializer(list, list),
+    )
+    # 内置 YiFile 预设是否已并入老版本配置（一次性加载迁移标记，界面不显示）
+    identityPresetsMerged = ConfigItem(
+        "Network", "IdentityPresetsMerged", False, BoolValidator(),
     )
 
     def set(self, item, value, save=True, copy=True):
@@ -368,6 +388,20 @@ class Config(QConfig):
 
 
 cfg = Config()
+
+
+def ensureBuiltinIdentityPresets() -> None:
+    """老版本配置不含内置 YiFile 预设：加载后补一次并落盘。
+
+    合并标记保证用户之后手动删除预设时不会被再次补回。
+    """
+    if cfg.identityPresetsMerged.value:
+        return
+    presets = cfg.identityPresets.value
+    if not any("*.yifile.com" in preset.get("hosts", []) for preset in presets):
+        cfg.set(cfg.identityPresets, [*presets, dict(BUILTIN_YIFILE_PRESET)], save=False)
+    cfg.set(cfg.identityPresetsMerged, True, save=False)
+    cfg.save()
 
 
 def currentOutputFolder() -> Path:

@@ -42,6 +42,9 @@ DOWNLOADABLE_EXTENSIONS = frozenset({
 
 # 池模式探测参数：单次探测整请求超时（秒）；顺延不设上限，扫全池直到成功或穷尽
 PROBE_TIMEOUT = 10
+# 带 Range 请求收到 200（Range 被忽略）且 content-length 小于此值，判定为 CDN
+# "出口 IP 冷却"错误页（如 YiFile 的 592 字节冷却页），不得用作文件大小
+TINY_200_MAX = 1024
 
 
 class _ProbeFailed(Exception):
@@ -251,6 +254,14 @@ async def _probeOnce(options: TaskOptions, entry: ProxyEntry | None, timeout: in
         name = toSafeFilename(name, fallback=f"file_{time_ns()}")
 
         lastModified = responseHeaders.get("last-modified", "")
+
+        # CDN"出口 IP 冷却"错误页：Range 请求被忽略（200）且响应体极小，
+        # 其 content-length 不得用作文件大小；放弃当前出口（服务器行为，不标黑代理）
+        if statusCode == 200 and not canUseRangeRequests and 0 < fileSize < TINY_200_MAX:
+            raise _ProbeFailed(
+                Exception(f"收到 {fileSize} 字节的响应（Range 请求被忽略），疑似出口 IP 冷却错误页"),
+                gotResponse=True,
+            )
     except BaseException as e:
         # 响应已到手后的解析异常同样归类为"收到响应"
         if not isinstance(e, (asyncio.CancelledError, _ProbeFailed)):

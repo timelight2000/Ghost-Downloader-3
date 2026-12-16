@@ -27,7 +27,7 @@ def setupEnvironment() -> None:
     logger.add(f"{APP_DATA_DIR}/GhostDownloader.log", rotation="512 KB", retention=5)
     sys.excepthook = _exceptionHook
 
-    from app.config.cfg import cfg
+    from app.config.cfg import cfg, ensureBuiltinIdentityPresets
     from app.config.constants import VERSION
     from app.platform.hidden_subprocess import setupHiddenSubprocess
     from qfluentwidgets import qconfig
@@ -45,6 +45,7 @@ def setupEnvironment() -> None:
     elif sys.platform == "darwin":
         patchMacFrameless()
     qconfig.load(f"{APP_DATA_DIR}/UserConfig.json", cfg)
+    ensureBuiltinIdentityPresets()
 
     if cfg.dpiScale.value != 0:
         os.environ["QT_ENABLE_HIGHDPI_SCALING"] = "0"

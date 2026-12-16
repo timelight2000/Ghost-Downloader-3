@@ -112,6 +112,47 @@ async def test_slow_proxy_swaps_after_two_bad_windows(config, startServer, tmp_p
         await slowRunner.cleanup()
 
 
+async def test_download_rejects_cooldown_page_and_rotates(config, startServer, tmp_path, monkeypatch):
+    """首片确认大小收到 200+592B 冷却错误页：不得覆写探测大小，中立换代理后正常下载。"""
+    import features.http_pack.task as httpTaskModule
+    monkeypatch.setattr(httpTaskModule, "STREAM_READ_TIMEOUT", 2)
+
+    content = buildFileContent(2048)
+    origin = await startServer(buildRangeHandler(content))  # 源服务器同时充当可用的正向代理
+
+    async def cooldownPage(request: web.Request) -> web.Response:
+        return web.Response(status=200, body=b"x" * 592, headers={"Content-Type": "text/html"})
+
+    cooldown = await startServer(cooldownPage)
+    pool = enablePool(tmp_path, [cooldown.rsplit("/", 1)[0], origin.rsplit("/", 1)[0]])
+    entries = {e.url: e for e in pool.entries}
+    entries[cooldown.rsplit("/", 1)[0]].reputation = 200  # 确保冷却代理先被抽中
+
+    task, step = buildStep(origin, tmp_path, fileSize=len(content))
+
+    await runStep(step)
+
+    assert (tmp_path / "test.bin").read_bytes() == content
+    assert task.fileSize == len(content)  # 未被 592 覆写
+    assert entries[cooldown.rsplit("/", 1)[0]].blacklisted is False  # 收到响应：中立不标黑
+    assert entries[cooldown.rsplit("/", 1)[0]].reputation == 200
+    assert entries[origin.rsplit("/", 1)[0]].proven is True
+
+
+async def test_download_trusts_server_size_drift_at_least_1mb(config, startServer, tmp_path):
+    """确认大小与探测值不符但 ≥1MB：视为服务端文件已更新，采信新大小。"""
+    content = buildFileContent(1114112)  # 1MB + 64KB
+    origin = await startServer(buildRangeHandler(content))
+
+    # 探测到的大小偏小（文件在探测后被更新）
+    task, step = buildStep(origin, tmp_path, fileSize=1048576)
+
+    await runStep(step)
+
+    assert (tmp_path / "test.bin").read_bytes() == content
+    assert task.fileSize == len(content)
+
+
 async def test_empty_pool_fails_task(config, startServer, tmp_path):
     origin = await startServer(buildRangeHandler(buildFileContent(100)))
     enablePool(tmp_path, ["# only comments"])

@@ -171,6 +171,46 @@ async def test_parse_neutral_on_http_error_then_next(http, startServer, tmp_path
         poolModule._proxyPool = None
 
 
+async def test_parse_rejects_cooldown_page_then_proves_next(http, startServer, tmp_path):
+    """冷却出口的 200+592B 错误页：收到响应属服务器行为，中立不标黑，换出口后解析成功。"""
+    import http_pack.proxy_pool as poolModule
+
+    origin = await startServer(buildNamedHandler("report.bin"))
+
+    async def cooldownPage(request: web.Request) -> web.Response:
+        return web.Response(status=200, body=b"x" * 592, headers={"Content-Type": "text/html"})
+
+    cooldown = await startServer(cooldownPage)
+    try:
+        pool = enablePool(tmp_path, [cooldown.rsplit("/", 1)[0], origin.rsplit("/", 1)[0]])
+        entries = {e.url: e for e in pool.entries}
+        entries[cooldown.rsplit("/", 1)[0]].reputation = 200  # 确保冷却代理先被抽中
+
+        task = await http.parse(TaskOptions(url=origin))
+
+        assert task.name == "report.bin"
+        assert task.fileSize == len(CONTENT)
+        assert entries[cooldown.rsplit("/", 1)[0]].blacklisted is False  # 中立不标黑
+        assert entries[cooldown.rsplit("/", 1)[0]].reputation == 200
+        assert entries[origin.rsplit("/", 1)[0]].proven is True
+    finally:
+        poolModule._proxyPool = None
+
+
+async def test_parse_fails_on_cooldown_page_via_fallback_request(http, startServer):
+    """首探无 Content-Length 走 0-0 回退、回退仍返回 592B 错误页时同样拒绝该出口。"""
+
+    async def cooldownNoCl(request: web.Request) -> web.Response:
+        if request.headers.get("Range") == "bytes=0-0":
+            return web.Response(status=200, body=b"x" * 592)
+        return web.Response(status=200, body=b"")
+
+    url = await startServer(cooldownNoCl)
+
+    with pytest.raises(Exception, match="冷却错误页"):
+        await http.parse(TaskOptions(url=url))
+
+
 async def test_parse_fails_when_all_proxies_dead(http, tmp_path):
     import http_pack.proxy_pool as poolModule
 
