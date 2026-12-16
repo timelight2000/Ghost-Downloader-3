@@ -119,6 +119,20 @@ def test_pick_excludes_in_use_and_supports_exclude(tmp_path):
     b.in_use = False
 
 
+def test_pick_next_excludes_tried_and_no_fallback(tmp_path):
+    pool = buildPool(tmp_path, "http://1.1.1.1:1", "http://2.2.2.2:1")
+    a, b = pool.entries
+    # 探测顺延：排除已试过的 → 只抽剩余的
+    assert pool.try_acquire_next(frozenset({a})) is b
+    pool.release(b, None)
+    assert pool.try_acquire_next(frozenset({a, b})) is None  # 全被排除 → None，不降级重试
+    # 对比：try_acquire 在唯一空闲即被排除项时仍降级返回（轮换回收语义）
+    b.in_use = True
+    assert pool.try_acquire(exclude=a) is a
+    pool.release(a, None)
+    b.in_use = False
+
+
 def test_blacklisted_fallback_when_all_blacklisted(tmp_path):
     pool = buildPool(tmp_path, "http://1.1.1.1:1", "http://2.2.2.2:1")
     a, b = pool.entries

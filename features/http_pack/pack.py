@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import replace
 from email.message import Message
@@ -16,11 +17,11 @@ from app.config.cfg import cfg
 from app.i18n import N
 from app.models.pack import FeaturePack, TaskParser
 from app.models.task import (
-    RemoteFile, Task, TaskOptions, ResourceTaskOptions, SpecialFileSize,
+    RemoteFile, Task, TaskError, TaskOptions, ResourceTaskOptions, SpecialFileSize,
 )
 from app.platform.filesystem import toSafeFilename
 from .task import HttpTask, HttpTaskStep
-from .proxy_pool import getProxyPool
+from .proxy_pool import ProxyEntry, ProxyPool, getProxyPool, maskProxyUrl
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QWidget
@@ -39,7 +40,73 @@ DOWNLOADABLE_EXTENSIONS = frozenset({
 })
 
 
+# 池模式探测参数：依次尝试的空闲代理上限、单次探测整请求超时（秒）
+PROBE_MAX_ATTEMPTS = 10
+PROBE_TIMEOUT = 10
+
+
+class _ProbeFailed(Exception):
+    """单次探测失败。gotResponse=True 表示收到了 HTTP 响应（服务器行为，非代理故障）。"""
+
+    def __init__(self, cause: BaseException, gotResponse: bool):
+        super().__init__(str(cause) or type(cause).__name__)
+        self.cause = cause
+        self.gotResponse = gotResponse
+
+
 async def probe(options: TaskOptions) -> RemoteFile:
+    pool = getProxyPool()
+    if pool is None:
+        try:
+            return await _probeOnce(options, None, 30)
+        except _ProbeFailed as e:
+            raise e.cause from e
+    return await _probeWithPool(options, pool)
+
+
+async def _probeWithPool(options: TaskOptions, pool: ProxyPool) -> RemoteFile:
+    """池模式探测：重置黑名单后逐个空闲代理顺延，直到一个解析成功。
+
+    无响应的失败（连接重置/超时）是代理故障 → 标黑；
+    收到响应的失败（403/404 等）多为站点按出口 IP 封禁 → 中立归还，继续下一个。
+    """
+    pool.reset_for_new_task()
+    tried: set[ProxyEntry] = set()
+    lastError: _ProbeFailed | None = None
+    for attempt in range(1, PROBE_MAX_ATTEMPTS + 1):
+        entry = pool.try_acquire_next(frozenset(tried))
+        if entry is None:
+            break
+        try:
+            result = await _probeOnce(options, entry, PROBE_TIMEOUT)
+        except _ProbeFailed as e:
+            pool.release(entry, None if e.gotResponse else False)
+            lastError = e
+            tried.add(entry)
+            logger.warning(
+                "探测代理失败 ({}/{}), 尝试下一个: {} ({})",
+                attempt, PROBE_MAX_ATTEMPTS, maskProxyUrl(entry.url),
+                "收到响应但结果异常" if e.gotResponse else "代理未响应",
+            )
+            continue
+        except BaseException:
+            # 取消等异常：中立归还后原样抛出
+            pool.release(entry, None)
+            raise
+        pool.release(entry, True)  # 探测成功：标 proven，下载优先使用
+        logger.info("探测成功: {} (第 {} 次尝试)", maskProxyUrl(entry.url), attempt)
+        return result
+
+    if lastError is None:
+        raise TaskError(N("TaskErrors", "代理池为空，请检查 proxy.txt"))
+    raise TaskError(
+        N("TaskErrors", "所有代理解析均失败：{detail}"),
+        detail=str(lastError),
+    ) from lastError
+
+
+async def _probeOnce(options: TaskOptions, entry: ProxyEntry | None, timeout: int) -> RemoteFile:
+    """单次探测：经指定代理（None 走全局代理设置）取前几字节，解析文件名、大小与 Range 支持。"""
     url = options.url
     userAgent = options.userAgent
     name = ""
@@ -49,14 +116,12 @@ async def probe(options: TaskOptions) -> RemoteFile:
         or next((v for k, v in options.headers.items() if k.lower() == "user-agent"), "")
     ) if profile == "auto" and not userAgent else ""
     emulation = toEmulation(profile, sourceUa)
-    pool = getProxyPool()
-    entry = pool.try_acquire() if pool is not None else None
     client = buildClient(
         emulation=emulation,
         headers=options.headers or None,
         userAgent=userAgent or None,
         sourceUserAgent=sourceUa,
-        timeout=30,
+        timeout=timeout,
         proxyUrl=entry.url if entry is not None else None,
     )
 
@@ -87,7 +152,12 @@ async def probe(options: TaskOptions) -> RemoteFile:
         probeHeaders = {"accept-encoding": "identity"}
         if rangeValue:
             probeHeaders["range"] = rangeValue
-        response = await client.get(url, headers=probeHeaders)
+        try:
+            response = await client.get(url, headers=probeHeaders)
+        except BaseException as e:
+            if not isinstance(e, asyncio.CancelledError):
+                raise _ProbeFailed(e, gotResponse=False) from e
+            raise
         try:
             status = response.status.as_int()
             if status not in {200, 206, 416}:
@@ -97,6 +167,10 @@ async def probe(options: TaskOptions) -> RemoteFile:
                 {bytes(k).decode().lower(): bytes(v).decode() for k, v in response.headers},
                 str(response.url),
             )
+        except BaseException as e:
+            if not isinstance(e, asyncio.CancelledError):
+                raise _ProbeFailed(e, gotResponse=True) from e
+            raise
         finally:
             response.close()
 
@@ -174,10 +248,13 @@ async def probe(options: TaskOptions) -> RemoteFile:
         name = toSafeFilename(name, fallback=f"file_{time_ns()}")
 
         lastModified = responseHeaders.get("last-modified", "")
+    except BaseException as e:
+        # 响应已到手后的解析异常同样归类为"收到响应"
+        if not isinstance(e, (asyncio.CancelledError, _ProbeFailed)):
+            raise _ProbeFailed(e, gotResponse=True) from e
+        raise
     finally:
         client.close()
-        if entry is not None:
-            pool.release(entry, None)
 
     return RemoteFile(
         name=name,

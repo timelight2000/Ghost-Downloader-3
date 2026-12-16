@@ -10,7 +10,7 @@ from app.config.cfg import cfg
 from app.models.task import Task, TaskError, TaskStatus
 from features.http_pack import proxy_pool
 from features.http_pack.task import HttpTask, HttpTaskStep
-from tests.helpers import buildFileContent, buildRangeHandler, runStep, waitUntil
+from tests.helpers import buildFileContent, buildRangeHandler, runStep, startSilentServer, waitUntil
 
 
 @pytest.fixture(autouse=True)
@@ -37,22 +37,6 @@ def buildStep(url: str, tmp_path: Path, *, fileSize: int, subworkerCount: int = 
     task = HttpTask(name="test.bin", url=url, outputFolder=tmp_path, fileSize=fileSize, steps=[step])
     task.setStatus(TaskStatus.RUNNING)
     return task, step
-
-
-async def startSilentServer() -> tuple[asyncio.Server, int]:
-    """黑洞代理：接受 TCP 连接后永不响应。"""
-
-    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        try:
-            while data := await reader.read(1024):
-                pass
-        except (ConnectionError, OSError):
-            pass
-        finally:
-            writer.close()
-
-    server = await asyncio.start_server(handle, "127.0.0.1", 0)
-    return server, server.sockets[0].getsockname()[1]
 
 
 async def test_blackhole_proxy_is_blacklisted_and_rotated(config, startServer, tmp_path, monkeypatch):

@@ -2361,7 +2361,7 @@ http://example.com/{mp4,mkv}/video</source>
 <context>
     <name>HttpPack</name>
     <message>
-        <location filename="../../../features/http_pack/pack.py" line="268"/>
+        <location filename="../../../features/http_pack/pack.py" line="345"/>
         <source>文件直链（视频、音频、压缩包、安装包、镜像、文档）</source>
         <translation type="unfinished"></translation>
     </message>
@@ -5404,7 +5404,14 @@ http://example.com/{mp4,mkv}/video</source>
     </message>
     <message>
         <location filename="../../i18n.py" line="88"/>
+        <location filename="../../../features/http_pack/pack.py" line="101"/>
         <source>代理池为空，请检查 proxy.txt</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location filename="../../i18n.py" line="89"/>
+        <location filename="../../../features/http_pack/pack.py" line="103"/>
+        <source>所有代理解析均失败：{detail}</source>
         <translation type="unfinished"></translation>
     </message>
     <message>

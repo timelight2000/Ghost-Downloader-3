@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import pytest
 from aiohttp import web
 
 from app.config.cfg import cfg
 from app.models.pack import PackServices
-from app.models.task import ResourceTaskOptions, TaskOptions
+from app.models.task import ResourceTaskOptions, TaskError, TaskOptions
 from http_pack.pack import HttpPack
 from http_pack.task import HttpTask
-from tests.helpers import buildFileContent, buildRangeHandler
+from tests.helpers import buildFileContent, buildRangeHandler, startSilentServer
 
 CONTENT = buildFileContent(1000)
 
@@ -101,3 +102,94 @@ async def test_parse_applies_identity_preset_over_browser_headers(http, startSer
     assert seen["user-agent"] == "pan.baidu.com"
     assert not any(k.startswith("sec-ch-ua") for k in seen)
     assert seen["cookie"] == "sid=xyz"
+
+
+def enablePool(tmp_path: Path, lines: list[str]):
+    """开启代理池。本文件经 http_pack.* 命名空间导入，须操作同一模块的全局池。"""
+    import http_pack.proxy_pool as poolModule
+
+    proxyFile = tmp_path / "proxy.txt"
+    proxyFile.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    cfg.proxyPoolPath.value = str(proxyFile)
+    cfg.proxyPoolEnabled.value = True
+    pool = poolModule.getProxyPool()
+    assert pool is not None
+    return pool
+
+
+async def test_parse_skips_blackhole_proxy_and_proves_next(http, startServer, tmp_path, monkeypatch):
+    import http_pack.pack as packModule
+    import http_pack.proxy_pool as poolModule
+    monkeypatch.setattr(packModule, "PROBE_TIMEOUT", 1)
+
+    origin = await startServer(buildNamedHandler("report.bin"))
+    silent, port = await startSilentServer()
+    try:
+        pool = enablePool(tmp_path, [f"http://127.0.0.1:{port}", origin.rsplit("/", 1)[0]])
+        entries = {e.url: e for e in pool.entries}
+        entries[f"http://127.0.0.1:{port}"].reputation = 200  # 确保黑洞代理先被抽中
+
+        task = await http.parse(TaskOptions(url=origin))
+
+        assert task.name == "report.bin"
+        assert task.fileSize == len(CONTENT)
+        blackhole = entries[f"http://127.0.0.1:{port}"]
+        working = entries[origin.rsplit("/", 1)[0]]
+        assert blackhole.blacklisted is True
+        assert blackhole.reputation == 199
+        assert working.blacklisted is False
+        assert working.proven is True
+        assert working.reputation == 101  # 探测成功 +1
+    finally:
+        silent.close()
+        await silent.wait_closed()
+        poolModule._proxyPool = None
+
+
+async def test_parse_neutral_on_http_error_then_next(http, startServer, tmp_path):
+    import http_pack.proxy_pool as poolModule
+
+    origin = await startServer(buildNamedHandler("report.bin"))
+
+    async def forbidden(request: web.Request) -> web.Response:
+        return web.Response(status=403)
+
+    blocked = await startServer(forbidden)  # 该服务器充当恒返回 403 的代理
+    try:
+        pool = enablePool(tmp_path, [blocked.rsplit("/", 1)[0], origin.rsplit("/", 1)[0]])
+        entries = {e.url: e for e in pool.entries}
+        entries[blocked.rsplit("/", 1)[0]].reputation = 200  # 确保 403 代理先被抽中
+
+        task = await http.parse(TaskOptions(url=origin))
+
+        assert task.name == "report.bin"
+        assert task.fileSize == len(CONTENT)
+        assert entries[blocked.rsplit("/", 1)[0]].blacklisted is False  # 收到响应：中立不标黑
+        assert entries[blocked.rsplit("/", 1)[0]].reputation == 200  # 中立归还不动信誉（保持预设值）
+        assert entries[origin.rsplit("/", 1)[0]].proven is True
+    finally:
+        poolModule._proxyPool = None
+
+
+async def test_parse_fails_when_all_proxies_dead(http, tmp_path):
+    import http_pack.proxy_pool as poolModule
+
+    pool = enablePool(tmp_path, ["http://127.0.0.1:1", "http://127.0.0.1:2"])
+    try:
+        with pytest.raises(TaskError, match="所有代理解析均失败"):
+            await http.parse(TaskOptions(url="http://example.com/file.bin"))
+
+        assert all(e.blacklisted for e in pool.entries)
+    finally:
+        poolModule._proxyPool = None
+
+
+async def test_parse_fails_on_empty_pool(http, tmp_path):
+    import http_pack.proxy_pool as poolModule
+
+    enablePool(tmp_path, ["# only comments"])
+    try:
+        with pytest.raises(TaskError, match="代理池为空"):
+            await http.parse(TaskOptions(url="http://example.com/file.bin"))
+    finally:
+        poolModule._proxyPool = None

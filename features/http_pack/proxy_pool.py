@@ -83,7 +83,7 @@ def normalizeProxyLine(line: str) -> str | None:
     return url
 
 
-@dataclass
+@dataclass(eq=False)  # 按身份比较：同 url 的代理在列表里是不同对象，须可哈希（排除集）
 class ProxyEntry:
     url: str
     reputation: int = INITIAL_REPUTATION
@@ -156,11 +156,15 @@ class ProxyPool:
         self.reload_if_changed()
         return sum(1 for e in self.entries if not e.in_use and not e.removed)
 
-    def _pick(self, exclude: ProxyEntry | None = None) -> ProxyEntry | None:
-        """抽取：未标黑优先 → 信誉高优先 → 同分中本任务验证过的（proven）优先 → 同分随机。"""
+    def _pick(self, exclude: frozenset[ProxyEntry], fallback: bool) -> ProxyEntry | None:
+        """抽取：未标黑优先 → 信誉高优先 → 同分中本任务验证过的（proven）优先 → 同分随机。
+
+        fallback=True：唯一空闲代理在排除集中时仍降级返回它（轮换语义，避免死锁）；
+        fallback=False：排除集内不再抽取（探测顺延语义，试过的不重试）。
+        """
         self.reload_if_changed()
-        free = [e for e in self.entries if not e.in_use and not e.removed and e is not exclude]
-        if not free and exclude is not None:
+        free = [e for e in self.entries if not e.in_use and not e.removed and e not in exclude]
+        if not free and fallback and exclude:
             free = [e for e in self.entries if not e.in_use and not e.removed]
         if not free:
             return None
@@ -173,8 +177,15 @@ class ProxyPool:
         return entry
 
     def try_acquire(self, exclude: ProxyEntry | None = None) -> ProxyEntry | None:
-        """非阻塞抽取；池中没有空闲代理时返回 None。"""
-        return self._pick(exclude)
+        """非阻塞抽取；池中没有空闲代理时返回 None。
+
+        exclude 是偏好不是禁止：唯一空闲即被排除项时仍返回它（轮换回收语义）。
+        """
+        return self._pick(frozenset({exclude}) if exclude is not None else frozenset(), fallback=True)
+
+    def try_acquire_next(self, exclude: frozenset[ProxyEntry]) -> ProxyEntry | None:
+        """探测顺延：抽取排除集中之外的空闲代理；没有新的空闲代理时返回 None。"""
+        return self._pick(exclude, fallback=False)
 
     # ---------- 归还 ----------
 

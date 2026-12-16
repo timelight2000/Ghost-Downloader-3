@@ -734,13 +734,12 @@ class HttpTaskStep(TaskStep):
         self._emulation = toEmulation(profile, self._sourceUa)
         self._effectiveUrl = self.url
         self.isFinishing = False
+        # 黑名单在探测阶段（pack.py probe）按新任务重置，这里不重置，探测发现的死代理继续保护本任务下载
         self._proxyPool = getProxyPool() if self.task.packId == "http" else None
         self._swProxyState = {}
 
         self.subworkers = self._loadRecord() if self.canUseRangeRequests else []
         isResuming = bool(self.subworkers)
-        if self._proxyPool is not None and not isResuming:
-            self._proxyPool.reset_for_new_task()
         if not isResuming:
             self._deleteRecord()
             self.subworkers = self._buildSubworkers()
