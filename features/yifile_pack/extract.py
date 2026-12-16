@@ -1,0 +1,227 @@
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from dataclasses import dataclass
+from typing import Callable
+from urllib.parse import unquote, urlencode, urlparse
+
+from loguru import logger
+from wreq import Method
+
+from app.client import buildClient, toEmulation
+from app.config.cfg import YIFILE_UA
+from app.models.task import TaskError
+
+YIFILE_ORIGIN = "https://www.yifile.com"
+YIFILE_SHARE_RE = re.compile(r"(?:https?://)?(?:www\.)?yifile\.com/f/([A-Za-z0-9_-]+)")
+# 每个出口 IP 的验证码提交只试 3 次；yifile 对标记 IP 的提交一律拒（NO|1），重试无意义
+MAX_CAPTCHA_ATTEMPTS = 3
+
+
+class ExtractError(Exception):
+    """提取失败。reason:
+    invalid   分享链接无效/过期/文件不存在（重试无意义）
+    cookie    cookie 失效，需浏览器更新后重试
+    network   网络/超时错误（可重试）
+    aborted   用户放弃验证码
+    captcha   验证码连续失败（出口 IP 可能被标记）
+    other     其他（页面结构变化等）
+    """
+
+    def __init__(self, reason: str, msg: str = ""):
+        super().__init__(msg or reason)
+        self.reason = reason
+        self.msg = msg or reason
+
+
+@dataclass(frozen=True)
+class ExtractResult:
+    dl3: str          # 直链（dl3.yifile.com 或 down-v2.php 代理形式）
+    name: str         # 明文文件名
+    size: int         # 页面显示大小（字节），0=未知
+    encrypted: bool   # 文件是否加密（data-encrypted）
+    password: str     # 分享密码（可空）
+
+
+def parseShareUrl(url: str) -> tuple[str, str] | None:
+    """返回 (file_key, password)；非 yifile 分享链接返回 None。"""
+    url = url.strip()
+    m = YIFILE_SHARE_RE.search(url)
+    if not m:
+        return None
+    key = unquote(m.group(1))
+    password = unquote(url.split("#", 1)[1]) if "#" in url else ""
+    return key, password
+
+
+def parseSharePage(html: str) -> dict:
+    """返回 key/csrf/encrypted/name/size/hasCaptcha；结构异常抛 ExtractError。"""
+    info = {"key": "", "csrf": "", "encrypted": False, "name": "", "size": 0, "hasCaptcha": False}
+    m = re.search(r'data-key="([^"]+)"', html)
+    if not m:
+        raise ExtractError("other", "页面结构异常：未找到 data-key")
+    info["key"] = m.group(1)
+    m = re.search(r'data-csrf="([^"]+)"', html)
+    if m:
+        info["csrf"] = m.group(1)
+    info["encrypted"] = 'data-encrypted="1"' in html
+    m = re.search(r'id="FileName"[^>]*>\s*([^<]+?)\s*<', html)
+    if m:
+        info["name"] = m.group(1).strip()
+    m = re.search(r'id="FileSize"[^>]*>\s*([^<]+?)\s*<', html)
+    if m:
+        info["size"] = _parseSize(m.group(1))
+    info["hasCaptcha"] = 'id="free-form"' in html
+    return info
+
+
+def extractLink(base: str) -> str:
+    """从 ajax 响应 base 里取出可下载的直链。"""
+    base = base.strip()
+    if "#" in base:
+        frag = base.split("#", 1)[1]
+        m = re.search(r"(?:^|&)url=([^&]+)", frag)
+        if m:
+            return unquote(m.group(1))
+    if base.startswith("http"):
+        return base
+    return YIFILE_ORIGIN + base
+
+
+def _parseSize(text: str) -> int:
+    m = re.search(r"([\d.]+)\s*([KMGkmg]?)\b", text or "")
+    if not m:
+        return 0
+    v = float(m.group(1))
+    unit = m.group(2).upper()
+    return int(v * {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3}[unit])
+
+
+def _buildClient(cookie: str):
+    headers = {"cookie": cookie} if cookie else None
+    return buildClient(
+        emulation=toEmulation("raw"),
+        headers=headers,
+        userAgent=YIFILE_UA,
+        timeout=30,
+    )
+
+
+async def _request(client, method: Method, url: str, headers: dict | None = None,
+                   body: bytes | None = None) -> tuple[int, bytes]:
+    kwargs: dict = {}
+    if headers:
+        kwargs["headers"] = headers
+    if body is not None:
+        kwargs["body"] = body
+    response = await client.request(method, url, **kwargs)
+    try:
+        status = response.status.as_int()
+        data = bytes(await response.bytes())
+        return status, data
+    finally:
+        response.close()
+
+
+async def getSharePage(client, key: str) -> str:
+    status, body = 0, b""
+    for _ in range(3):  # 弱网络正文易空，同出口重试
+        status, body = await _request(client, Method.GET, f"{YIFILE_ORIGIN}/f/{key}")
+        if status == 200 and len(body) >= 512:
+            break
+        await asyncio.sleep(0.5)
+    html = body.decode("utf-8", "replace")
+    if status == 404 or re.search(r"链接已失效|文件不存在|分享已取消|已删除", html):
+        raise ExtractError("invalid", "分享链接无效或已失效")
+    if not html:
+        raise ExtractError("network", f"分享页获取失败（HTTP {status}，重试 3 次）")
+    if "login" in html.lower() and "free-form" not in html and 'id="FileName"' not in html:
+        raise ExtractError("cookie", "cookie 可能已失效（页面要求登录）")
+    return html
+
+
+async def getCaptcha(client, key: str) -> bytes:
+    t = str(int(time.time() * 1000))
+    status = 0
+    for _ in range(3):
+        status, body = await _request(
+            client, Method.GET,
+            f"{YIFILE_ORIGIN}/includes/imgcode.inc.php?verycode_type=2&t={t}",
+            headers={"referer": f"{YIFILE_ORIGIN}/f/{key}"},
+        )
+        i = body.find(b"\x89PNG")  # 允许正文前带垃圾（代理双重封装）
+        if i >= 0:
+            j = body.find(b"IEND", i)
+            return body[i:j + 8] if j >= 0 else body[i:]
+        await asyncio.sleep(0.5)
+    raise ExtractError("captcha", f"验证码图片获取失败（HTTP {status}，重试 3 次）")
+
+
+async def postDownload(client, info: dict, verycode: str) -> str:
+    data = urlencode({"action": "yifile_down", "file_key": info["key"],
+                      "csrf": info["csrf"], "verycode": verycode})
+    status, body = await _request(
+        client, Method.POST, f"{YIFILE_ORIGIN}/ajax.php",
+        headers={
+            "content-type": "application/x-www-form-urlencoded",
+            "x-csrf-token": info["csrf"],
+            "referer": f"{YIFILE_ORIGIN}/f/{info['key']}",
+        },
+        body=data.encode(),
+    )
+    text = body.decode("utf-8", "replace").strip()
+    if status == 401 or "请先登录" in text or "login" in text.lower():
+        raise ExtractError("cookie", "cookie 已失效，请在浏览器更新后重试")
+    # 劣质代理可能给正文加前缀（双重封装等），从标记处截取
+    if not text.startswith(("true|", "NO|")):
+        m = re.search(r"(?:^|\n)(true\||NO\|)", text)
+        if m:
+            text = text[m.start(1):]
+    return text
+
+
+async def extract(shareUrl: str, cookie: str,
+                  captchaFn: Callable[[bytes], str | None] | None) -> ExtractResult:
+    """主入口。captchaFn(png字节)->str|None（GUI 对话框/CLI 输入），None 表示放弃。
+    无需验证码的分享直接跳过该步。"""
+    parsed = parseShareUrl(shareUrl)
+    if parsed is None:
+        raise ExtractError("other", "不是 YiFile 分享链接")
+    key, password = parsed
+    client = _buildClient(cookie)
+    try:
+        html = await getSharePage(client, key)
+        info = parseSharePage(html)
+
+        base = ""
+        if info["hasCaptcha"]:
+            for attempt in range(1, MAX_CAPTCHA_ATTEMPTS + 1):
+                png = await getCaptcha(client, key)
+                if captchaFn is None:
+                    raise ExtractError("aborted", "该分享需要验证码，但当前环境不支持验证码输入")
+                code = captchaFn(png)
+                if code is None:
+                    raise ExtractError("aborted", "用户放弃输入验证码")
+                text = await postDownload(client, info, code.strip())
+                if text.startswith("true|"):
+                    base = text[5:]
+                    logger.info("YiFile 验证码通过（第 {} 次）", attempt)
+                    break
+                logger.warning("YiFile 验证码未通过 ({}/{}), 响应: {!r}", attempt, MAX_CAPTCHA_ATTEMPTS, text[:50])
+                if attempt == MAX_CAPTCHA_ATTEMPTS:
+                    raise ExtractError("captcha", "验证码未通过——该出口 IP 可能被 YiFile 限流，请稍后重试")
+        else:
+            # 无验证码表单：页面上已带直链（VIP/credit/免验证分享）
+            m = re.search(r'href="([^"]*(?:dl3\.yifile\.com|/down(?:-v2)?\.html)[^"]*)"', html)
+            if not m:
+                raise ExtractError("other", "页面既无验证码表单也无现成下载链接（结构可能已变化）")
+            base = m.group(1)
+
+        dl3 = extractLink(base)
+        name = info["name"] or unquote(urlparse(dl3).path.split("/")[-1]) or f"yifile_{key}"
+        return ExtractResult(dl3=dl3, name=name, size=info["size"],
+                             encrypted=info["encrypted"], password=password)
+    finally:
+        client.close()

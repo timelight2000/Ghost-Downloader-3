@@ -1,0 +1,294 @@
+from __future__ import annotations
+
+import asyncio
+from urllib.parse import quote
+
+import pytest
+from aiohttp import web
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+from app.models.pack import PackServices
+from app.models.task import TaskError, TaskOptions, TaskStatus
+from http_pack.pack import HttpPack
+from tests.helpers import buildFileContent, buildRangeHandler, waitUntil
+from yifile_pack import extract as yifile_extract
+from yifile_pack.decrypt import CHUNK, makeKey
+from yifile_pack.extract import (
+    ExtractError,
+    extract,
+    extractLink,
+    parseSharePage,
+    parseShareUrl,
+)
+from yifile_pack.pack import YifilePack
+from yifile_pack.task import YifileDecryptStep, YifileTask
+
+PASS = "test-pass-1"
+PLAIN = buildFileContent(300_000)
+# 1x1 透明 PNG（验证码接口返回体）
+PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000a49444154789c626001000000050001"
+    "0d0a2db40000000049454e44ae426082"
+)
+
+
+def buildCipher(plain: bytes, password: str, chunk: int = CHUNK) -> bytes:
+    """按 YiFile 规则加密（CTR 加密/解密同一算法），供测试构造密文。"""
+    key, base = makeKey(password)
+    out = bytearray()
+    for i in range(0, len(plain), chunk):
+        counter = bytearray(base)
+        counter[12:16] = (i // chunk).to_bytes(4, "big")
+        out += Cipher(algorithms.AES(key), modes.CTR(bytes(counter))).encryptor().update(plain[i:i + chunk])
+    return bytes(out)
+
+
+def buildSharePage(key: str, encrypted: bool, withCaptcha: bool, name: str = "sample.7z", size: str = "1 M") -> str:
+    encryptedAttr = ' data-encrypted="1"' if encrypted else ""
+    form = '<form id="free-form"><input name="verycode"/></form>' if withCaptcha else \
+        '<a href="/down-v2.html?dc=1">下载</a>'
+    return f"""<html><body>
+    <div id="fileBox" data-key="{key}" data-csrf="csrf-1"{encryptedAttr}></div>
+    <span id="FileName">{name}</span>
+    <span id="FileSize">{size}</span>
+    {form}
+    </body></html>"""
+
+
+def buildFakeYifileApp(encrypted: bool, withCaptcha: bool, content: bytes, validCode: str) -> web.Application:
+    async def share(request: web.Request) -> web.Response:
+        return web.Response(text=buildSharePage(request.match_info["key"], encrypted, withCaptcha),
+                            content_type="text/html")
+
+    async def imgcode(request: web.Request) -> web.Response:
+        return web.Response(body=PNG, content_type="image/png")
+
+    async def ajax(request: web.Request) -> web.Response:
+        form = await request.post()
+        if form.get("verycode") == validCode:
+            dl3 = f"http://{request.host}/file"
+            return web.Response(text=f"true|/down.html?dc=1#url={quote(dl3)}", content_type="text/plain")
+        return web.Response(text="NO|1", content_type="text/plain")
+
+    dl3Handler = buildRangeHandler(content)
+
+    async def dl3(request: web.Request) -> web.Response:
+        response = await dl3Handler(request)
+        response.headers["Content-Disposition"] = 'attachment; filename="sample.7z"'
+        return response
+
+    app = web.Application()
+    app.router.add_get("/f/{key:.*}", share)
+    app.router.add_get("/includes/imgcode.inc.php", imgcode)
+    app.router.add_post("/ajax.php", ajax)
+    app.router.add_get("/down-v2.html", dl3)
+    app.router.add_get("/file", dl3)
+    return app
+
+
+@pytest.fixture
+async def fakeYifile():
+    runners = []
+
+    async def start(encrypted=True, withCaptcha=False, content=None, validCode="1234") -> str:
+        if content is None:
+            content = buildCipher(PLAIN, PASS)
+        app = buildFakeYifileApp(encrypted, withCaptcha, content, validCode)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        runners.append(runner)
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        return f"http://127.0.0.1:{runner.addresses[0][1]}"
+
+    yield start
+
+    for runner in runners:
+        await runner.cleanup()
+
+
+@pytest.fixture(params=["desktop", "android"])
+def engine(startEngine, request):
+    return startEngine(request.param)
+
+
+@pytest.fixture
+def features(engine):
+    services = PackServices(coroutineRunner=engine.coroutineRunner, speedMeter=engine.speedMeter)
+    for pack in (HttpPack(services), YifilePack(services)):
+        engine.featureService.register(pack)
+    return engine.featureService
+
+
+# ── 分享链接与页面解析 ──
+
+def test_parse_share_url_extracts_key_and_password():
+    assert parseShareUrl("https://www.yifile.com/f/abc123#my-pass") == ("abc123", "my-pass")
+    assert parseShareUrl("https://www.yifile.com/f/abc123") == ("abc123", "")
+    assert parseShareUrl("https://www.yifile.com/f/abc123?x=1#p%20q") == ("abc123", "p q")
+    assert parseShareUrl("https://example.com/f/abc123#x") is None
+    assert parseShareUrl("https://www.yifile.com/index.html") is None
+
+
+def test_parse_share_page_reads_metadata():
+    info = parseSharePage(buildSharePage("k1", encrypted=True, withCaptcha=False))
+    assert info == {"key": "k1", "csrf": "csrf-1", "encrypted": True,
+                    "name": "sample.7z", "size": 1024 * 1024, "hasCaptcha": False}
+    info = parseSharePage(buildSharePage("k2", encrypted=False, withCaptcha=True))
+    assert info["encrypted"] is False and info["hasCaptcha"] is True
+
+
+def test_parse_share_page_without_key_fails():
+    with pytest.raises(ExtractError):
+        parseSharePage("<html><body>no data-key</body></html>")
+
+
+def test_extract_link_forms():
+    assert extractLink("/down.html?dc=1#url=http%3A%2F%2Fcdn.example.com%2Fa%2Fb.7z") \
+        == "http://cdn.example.com/a/b.7z"
+    assert extractLink("http://cdn.example.com/a/b.7z") == "http://cdn.example.com/a/b.7z"
+    assert extractLink("/down-v2.html?dc=1") == "https://www.yifile.com/down-v2.html?dc=1"
+
+
+# ── 提取流程（本机伪造 YiFile） ──
+
+async def test_extract_without_captcha_returns_direct_link(fakeYifile, monkeypatch):
+    base = await fakeYifile()
+    monkeypatch.setattr(yifile_extract, "YIFILE_ORIGIN", base)
+
+    result = await extract("https://www.yifile.com/f/abc123#pw-1", cookie="", captchaFn=None)
+
+    assert result.dl3 == f"{base}/down-v2.html?dc=1"
+    assert result.name == "sample.7z"
+    assert result.encrypted is True
+    assert result.password == "pw-1"
+
+
+async def test_extract_captcha_flow_posts_code_and_returns_direct_link(fakeYifile, monkeypatch):
+    base = await fakeYifile(withCaptcha=True)
+    monkeypatch.setattr(yifile_extract, "YIFILE_ORIGIN", base)
+
+    result = await extract("https://www.yifile.com/f/abc123#pw-1", cookie="",
+                           captchaFn=lambda png: "1234")
+
+    assert result.dl3 == f"{base}/file"
+    assert result.name == "sample.7z"
+
+
+async def test_extract_aborts_when_user_gives_up(fakeYifile, monkeypatch):
+    base = await fakeYifile(withCaptcha=True)
+    monkeypatch.setattr(yifile_extract, "YIFILE_ORIGIN", base)
+
+    with pytest.raises(ExtractError) as exc:
+        await extract("https://www.yifile.com/f/abc123", cookie="", captchaFn=lambda png: None)
+
+    assert exc.value.reason == "aborted"
+
+
+async def test_extract_fails_after_wrong_captcha(fakeYifile, monkeypatch):
+    base = await fakeYifile(withCaptcha=True)
+    monkeypatch.setattr(yifile_extract, "YIFILE_ORIGIN", base)
+
+    with pytest.raises(ExtractError) as exc:
+        await extract("https://www.yifile.com/f/abc123", cookie="", captchaFn=lambda png: "0000")
+
+    assert exc.value.reason == "captcha"
+
+
+# ── 解密步骤 ──
+
+async def test_decrypt_step_decrypts_in_blocks(tmp_path, monkeypatch):
+    chunk = 64 * 1024
+    monkeypatch.setattr("yifile_pack.decrypt.CHUNK", chunk)
+    monkeypatch.setattr("yifile_pack.task.CHUNK", chunk)
+    (tmp_path / "sample.7z").write_bytes(buildCipher(PLAIN, PASS, chunk))
+
+    task = YifileTask(name="sample.7z", url="https://www.yifile.com/f/abc#pw",
+                      fileSize=len(PLAIN), outputFolder=tmp_path)
+    task.addStep(YifileDecryptStep(stepIndex=1, password=PASS))
+
+    async def waitForSpeedLimit():
+        pass
+
+    await task.decryptStep.run(lambda n: None, waitForSpeedLimit)
+
+    assert (tmp_path / "sample.7z").read_bytes() == PLAIN
+    assert not task.partPath.exists()
+
+
+async def test_decrypt_step_resumes_from_block_boundary(tmp_path, monkeypatch):
+    chunk = 64 * 1024
+    monkeypatch.setattr("yifile_pack.decrypt.CHUNK", chunk)
+    monkeypatch.setattr("yifile_pack.task.CHUNK", chunk)
+    (tmp_path / "sample.7z").write_bytes(buildCipher(PLAIN, PASS, chunk))
+
+    task = YifileTask(name="sample.7z", url="https://www.yifile.com/f/abc#pw",
+                      fileSize=len(PLAIN), outputFolder=tmp_path)
+    task.addStep(YifileDecryptStep(stepIndex=1, password=PASS))
+    # 模拟上次已解出第一块后中断
+    task.partPath.mkdir()
+    (task.partPath / "decrypted").write_bytes(PLAIN[:chunk])
+
+    async def waitForSpeedLimit():
+        pass
+
+    await task.decryptStep.run(lambda n: None, waitForSpeedLimit)
+
+    assert (tmp_path / "sample.7z").read_bytes() == PLAIN
+    assert not task.partPath.exists()
+
+
+async def test_decrypt_step_fails_when_encrypted_file_missing(tmp_path):
+    task = YifileTask(name="sample.7z", url="https://www.yifile.com/f/abc#pw",
+                      fileSize=len(PLAIN), outputFolder=tmp_path)
+    task.addStep(YifileDecryptStep(stepIndex=1, password=PASS))
+
+    async def waitForSpeedLimit():
+        pass
+
+    with pytest.raises(TaskError):
+        await task.decryptStep.run(lambda n: None, waitForSpeedLimit)
+
+
+# ── 完整任务流：解析分享链接 → 下载直链 → 解密 → 删除临时加密文件 ──
+
+async def test_run_encrypted_share_downloads_decrypts_and_leaves_plain_file(
+        features, engine, fakeYifile, monkeypatch, downloadFolder):
+    base = await fakeYifile()
+    monkeypatch.setattr(yifile_extract, "YIFILE_ORIGIN", base)
+
+    task = await features.parse(
+        TaskOptions(url=f"https://www.yifile.com/f/abc123#{PASS}", outputFolder=downloadFolder))
+
+    assert isinstance(task, YifileTask)
+    assert task.name == "sample.7z"
+    assert task.fileSize == len(PLAIN)
+    assert task.decryptStep is not None
+    assert task.decryptStep.password == PASS
+
+    engine.taskService.add(task)
+    await waitUntil(lambda: task.status in {TaskStatus.COMPLETED, TaskStatus.FAILED}, timeout=30)
+
+    assert task.status == TaskStatus.COMPLETED
+    assert (downloadFolder / "sample.7z").read_bytes() == PLAIN
+    assert not (downloadFolder / "sample.7z.ghd").exists()
+    assert [path.name for path in downloadFolder.iterdir()] == ["sample.7z"]
+
+
+async def test_run_unencrypted_share_downloads_without_decrypt_step(
+        features, engine, fakeYifile, monkeypatch, downloadFolder):
+    base = await fakeYifile(encrypted=False, content=PLAIN)
+    monkeypatch.setattr(yifile_extract, "YIFILE_ORIGIN", base)
+
+    task = await features.parse(
+        TaskOptions(url="https://www.yifile.com/f/plain1", outputFolder=downloadFolder))
+
+    assert isinstance(task, YifileTask)
+    assert task.decryptStep is None
+
+    engine.taskService.add(task)
+    await waitUntil(lambda: task.status in {TaskStatus.COMPLETED, TaskStatus.FAILED}, timeout=30)
+
+    assert task.status == TaskStatus.COMPLETED
+    assert (downloadFolder / "sample.7z").read_bytes() == PLAIN
