@@ -20,6 +20,8 @@ from .decrypt import CHUNK, magicHint, makeKey, newDecryptor
 class YifileTask(Task):
     packId: str = "yifile"
     canEdit = True
+    # 直链在 YiFile CDN（dl3.yifile.com），按出口 IP 限速/冷却，须走代理池
+    usesProxyPool = True
 
     @property
     def downloadStep(self) -> HttpTaskStep:

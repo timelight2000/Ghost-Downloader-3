@@ -743,7 +743,8 @@ class HttpTaskStep(TaskStep):
         self._effectiveUrl = self.url
         self.isFinishing = False
         # 黑名单在探测阶段（pack.py probe）按新任务重置，这里不重置，探测发现的死代理继续保护本任务下载
-        self._proxyPool = getProxyPool() if self.task.packId == "http" else None
+        # github 换链后 packId 变为 github（release CDN 无按 IP 限速），不启用池
+        self._proxyPool = getProxyPool() if self.task.packId == "http" or self.task.usesProxyPool else None
         self._swProxyState = {}
 
         self.subworkers = self._loadRecord() if self.canUseRangeRequests else []

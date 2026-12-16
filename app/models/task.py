@@ -232,6 +232,8 @@ class Task:
     fileType: ClassVar[type[TaskFile]] = TaskFile
     hasOutputFile: ClassVar[bool] = True
     canSeed: ClassVar[bool] = False
+    # 下载步骤是否启用代理池（proxy.txt）。http 任务恒开；其余 pack 按需在子类置 True
+    usesProxyPool: ClassVar[bool] = False
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
