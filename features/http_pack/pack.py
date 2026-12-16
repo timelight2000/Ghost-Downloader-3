@@ -40,8 +40,7 @@ DOWNLOADABLE_EXTENSIONS = frozenset({
 })
 
 
-# 池模式探测参数：依次尝试的空闲代理上限、单次探测整请求超时（秒）
-PROBE_MAX_ATTEMPTS = 10
+# 池模式探测参数：单次探测整请求超时（秒）；顺延不设上限，扫全池直到成功或穷尽
 PROBE_TIMEOUT = 10
 
 
@@ -65,18 +64,22 @@ async def probe(options: TaskOptions) -> RemoteFile:
 
 
 async def _probeWithPool(options: TaskOptions, pool: ProxyPool) -> RemoteFile:
-    """池模式探测：重置黑名单后逐个空闲代理顺延，直到一个解析成功。
+    """池模式探测：重置黑名单后逐个空闲代理顺延，直到解析成功或池耗尽。
 
     无响应的失败（连接重置/超时）是代理故障 → 标黑；
     收到响应的失败（403/404 等）多为站点按出口 IP 封禁 → 中立归还，继续下一个。
+    不设尝试上限，扫全池（大池时最坏耗时可达分钟级）。
     """
     pool.reset_for_new_task()
     tried: set[ProxyEntry] = set()
+    total = pool.total_count()
     lastError: _ProbeFailed | None = None
-    for attempt in range(1, PROBE_MAX_ATTEMPTS + 1):
+    attempt = 0
+    while True:
         entry = pool.try_acquire_next(frozenset(tried))
         if entry is None:
             break
+        attempt += 1
         try:
             result = await _probeOnce(options, entry, PROBE_TIMEOUT)
         except _ProbeFailed as e:
@@ -84,8 +87,8 @@ async def _probeWithPool(options: TaskOptions, pool: ProxyPool) -> RemoteFile:
             lastError = e
             tried.add(entry)
             logger.warning(
-                "探测代理失败 ({}/{}), 尝试下一个: {} ({})",
-                attempt, PROBE_MAX_ATTEMPTS, maskProxyUrl(entry.url),
+                "探测代理失败 (第 {}/{} 次), 尝试下一个: {} ({})",
+                attempt, total, maskProxyUrl(entry.url),
                 "收到响应但结果异常" if e.gotResponse else "代理未响应",
             )
             continue
@@ -94,7 +97,7 @@ async def _probeWithPool(options: TaskOptions, pool: ProxyPool) -> RemoteFile:
             pool.release(entry, None)
             raise
         pool.release(entry, True)  # 探测成功：标 proven，下载优先使用
-        logger.info("探测成功: {} (第 {} 次尝试)", maskProxyUrl(entry.url), attempt)
+        logger.info("探测成功: {} (第 {} 次尝试, 共 {} 个代理)", maskProxyUrl(entry.url), attempt, total)
         return result
 
     if lastError is None:
