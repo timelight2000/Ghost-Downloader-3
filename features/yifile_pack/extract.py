@@ -269,15 +269,6 @@ async def postDownload(jar: str, info: dict, verycode: str,
     return text
 
 
-# 提取阶段最多尝试的代理出口数：每个出口 IP 有独立的验证码取图/提交配额，
-# 失败（不可达/验证码不过）标黑顺延。实测公网池 25 抽样：44% 死代理、
-# 约 20% 中途掉线、仅 1/4 能走到验证码提交；且 yifile 对被标记出口 IP 的
-# 提交一律拒（NO|1，正确码也拒），需要多换几个出口才有命中干净出口的概率
-# （参考项目同池 352 出口顺序尝试，通常第 2-3 个活出口命中）。设上限防坏池
-# 拖死整个提取：50 个 × 平均 ~10s ≈ 最坏 8 分钟
-MAX_EXITS_PER_EXTRACT = 50
-
-
 async def extract(shareUrl: str, cookie: str,
                   captchaFn: Callable[[bytes], str | None] | None) -> ExtractResult:
     """主入口。captchaFn(png字节)->str|None（GUI 对话框/CLI 输入），None 表示放弃。
@@ -285,7 +276,8 @@ async def extract(shareUrl: str, cookie: str,
 
     代理池开启时，提取全程（分享页/验证码/直链）走池出口：验证码从出口 IP 提交，
     本机 IP 不消耗配额（被标记的本机 IP 即使提交正确码也返回 NO|1）；出口失败
-    标黑后顺延下一个。池关闭、池无可用出口或出口用尽时回退直连。"""
+    标黑后顺延下一个，一直试到池空（每个出口最多试一次：已试出口进 exclude 集
+    不再被抽取）。池关闭或池空时回退直连。"""
     parsed = parseShareUrl(shareUrl)
     if parsed is None:
         raise ExtractError("other", "不是 YiFile 分享链接")
@@ -295,7 +287,7 @@ async def extract(shareUrl: str, cookie: str,
     if pool is not None:
         tried: set = set()
         lastError: ExtractError | None = None
-        for _ in range(MAX_EXITS_PER_EXTRACT):
+        while True:
             entry = pool.try_acquire() if not tried else pool.try_acquire_next(frozenset(tried))
             if entry is None:
                 break
