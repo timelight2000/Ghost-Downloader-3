@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QEventLoop, QObject, Qt, Signal
+import threading
+
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QLineEdit, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QLineEdit, QVBoxLayout
 
 from qfluentwidgets import PushButton, PrimaryPushButton
 
@@ -10,7 +12,7 @@ from qfluentwidgets import PushButton, PrimaryPushButton
 class CaptchaDialog(QDialog):
     """验证码输入对话框：展示验证码图片，返回用户输入的文字。"""
 
-    def __init__(self, png: bytes, parent: QWidget | None = None):
+    def __init__(self, png: bytes, parent=None):
         super().__init__(parent)
         self.setWindowTitle(self.tr("YiFile 验证码"))
         self.setFixedSize(280, 0)
@@ -50,50 +52,38 @@ class CaptchaDialog(QDialog):
         return self.input.text().strip()
 
 
-class CaptchaBridge(QObject):
-    """从 worker 线程请求 GUI 线程弹出验证码对话框，阻塞等待结果。
-
-    对象以 GUI 线程的 QApplication 为 parent（归属 GUI 线程），
-    worker 线程 emit 的信号按 queued 投递到 GUI 线程执行。
-    """
-    _requested = Signal(bytes)
-
-    def __init__(self, app):
-        super().__init__(app)
-        self._result: str = ""
-        self._accepted = False
-        self._loop = QEventLoop()
-        self._requested.connect(self._onRequested)
-
-    def ask(self, png: bytes) -> str | None:
-        self._result, self._accepted = "", False
-        self._requested.emit(png)
-        self._loop.exec()
-        return self._result if self._accepted else None
-
-    def _onRequested(self, png: bytes) -> None:
-        from app.platform.desktop import raiseWindow
-
-        dialog = CaptchaDialog(png, parent=self._qApp().activeWindow())
-        try:
-            raiseWindow(dialog)
-            if dialog.exec() == QDialog.DialogCode.Accepted and dialog.code():
-                self._result = dialog.code()
-                self._accepted = True
-        finally:
-            self._loop.quit()
-            dialog.deleteLater()
-
-
 def askCaptcha(png: bytes) -> str | None:
-    """供 extract() 使用：弹出 GUI 对话框等待用户输入；无图形界面时返回 None（放弃）。"""
+    """供 extract() 使用：在 GUI 线程弹出对话框等待用户输入；无图形界面时返回 None（放弃）。
+
+    调用者是 asyncio worker 线程。Qt 对象的线程亲和性由**创建它的线程**决定，
+    在工作线程创建 QObject/对话框会导致信号变 DirectConnection、跨线程 show() 挂起，
+    因此整个对话框流程必须投递到 GUI 线程执行：用
+    QTimer.singleShot(msec, context, functor) 投递到 signalBus（GUI 线程归属），
+    worker 在此用 threading.Event 阻塞等待结果。
+    """
+    from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
+
+    from app.platform.desktop import raiseWindow
+    from app.signal_bus import signalBus
 
     app = QApplication.instance()
     if app is None:
         return None
-    bridge = CaptchaBridge(app)
-    try:
-        return bridge.ask(png)
-    finally:
-        bridge.deleteLater()
+
+    state: dict[str, str | None] = {"code": None}
+    done = threading.Event()
+
+    def runOnGui() -> None:
+        dialog = CaptchaDialog(png, parent=app.activeWindow())
+        try:
+            raiseWindow(dialog)
+            if dialog.exec() == QDialog.DialogCode.Accepted and dialog.code():
+                state["code"] = dialog.code()
+        finally:
+            dialog.deleteLater()
+            done.set()
+
+    QTimer.singleShot(0, signalBus, runOnGui)
+    done.wait()
+    return state["code"]
