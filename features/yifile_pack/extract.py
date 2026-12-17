@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import random
 import re
 import shutil
 import sys
@@ -14,6 +15,7 @@ from urllib.parse import unquote, urlencode, urlparse
 from loguru import logger
 
 from app.config.cfg import YIFILE_UA
+from .captcha_ocr import recognizeCaptcha
 
 YIFILE_ORIGIN = "https://www.yifile.com"
 YIFILE_SHARE_RE = re.compile(r"(?:https?://)?(?:www\.)?yifile\.com/f/([A-Za-z0-9_-]+)")
@@ -255,11 +257,18 @@ async def extract(shareUrl: str, cookie: str,
         if info["hasCaptcha"]:
             for attempt in range(1, MAX_CAPTCHA_ATTEMPTS + 1):
                 png = await getCaptcha(jar, key)
-                if captchaFn is None:
-                    raise ExtractError("aborted", "该分享需要验证码，但当前环境不支持验证码输入")
-                code = captchaFn(png)
-                if code is None:
-                    raise ExtractError("aborted", "用户放弃输入验证码")
+                code, confident = recognizeCaptcha(png)
+                if code:
+                    logger.info("YiFile 验证码 OCR 自动识别: {}{}", code, "" if confident else " (低置信)")
+                    # 模拟人工"看图再敲字"的节奏，总时长保持随机 2~5 秒（参考项目实测防限流手段）
+                    await asyncio.sleep(random.uniform(2.0, 5.0))
+                else:
+                    if captchaFn is None:
+                        raise ExtractError("aborted", "该分享需要验证码，OCR 未识别出结果且当前环境不支持验证码输入")
+                    logger.info("YiFile 验证码 OCR 未出结果，转人工输入")
+                    code = captchaFn(png)
+                    if code is None:
+                        raise ExtractError("aborted", "用户放弃输入验证码")
                 text = await postDownload(jar, info, code.strip())
                 if text.startswith("true|"):
                     base = text[5:]
