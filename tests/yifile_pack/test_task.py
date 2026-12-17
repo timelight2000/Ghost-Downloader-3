@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from urllib.parse import quote
 
 import pytest
@@ -31,6 +32,8 @@ PNG = bytes.fromhex(
     "0000000a49444154789c626001000000050001"
     "0d0a2db40000000049454e44ae426082"
 )
+# 真实 yifile 验证码样本（ZEK5，OCR 基准）
+SAMPLE_PNG = Path(__file__).resolve().parents[1] / "samples" / "yifile_captcha_zek5.png"
 
 
 def buildCipher(plain: bytes, password: str, chunk: int = CHUNK) -> bytes:
@@ -56,13 +59,14 @@ def buildSharePage(key: str, encrypted: bool, withCaptcha: bool, name: str = "sa
     </body></html>"""
 
 
-def buildFakeYifileApp(encrypted: bool, withCaptcha: bool, content: bytes, validCode: str) -> web.Application:
+def buildFakeYifileApp(encrypted: bool, withCaptcha: bool, content: bytes, validCode: str,
+                       captchaPng: bytes | None = None) -> web.Application:
     async def share(request: web.Request) -> web.Response:
         return web.Response(text=buildSharePage(request.match_info["key"], encrypted, withCaptcha),
                             content_type="text/html")
 
     async def imgcode(request: web.Request) -> web.Response:
-        return web.Response(body=PNG, content_type="image/png")
+        return web.Response(body=captchaPng or PNG, content_type="image/png")
 
     async def ajax(request: web.Request) -> web.Response:
         form = await request.post()
@@ -87,14 +91,21 @@ def buildFakeYifileApp(encrypted: bool, withCaptcha: bool, content: bytes, valid
     return app
 
 
+@pytest.fixture(autouse=True)
+def noProxyPoolByDefault(monkeypatch):
+    """extract 流程测试默认走直连路径；需要池的用例自行覆盖 getProxyPool。"""
+    monkeypatch.setattr(yifile_extract, "getProxyPool", lambda: None)
+
+
 @pytest.fixture
 async def fakeYifile():
     runners = []
 
-    async def start(encrypted=True, withCaptcha=False, content=None, validCode="1234") -> str:
+    async def start(encrypted=True, withCaptcha=False, content=None, validCode="1234",
+                    captchaPng=None) -> str:
         if content is None:
             content = buildCipher(PLAIN, PASS)
-        app = buildFakeYifileApp(encrypted, withCaptcha, content, validCode)
+        app = buildFakeYifileApp(encrypted, withCaptcha, content, validCode, captchaPng)
         runner = web.AppRunner(app)
         await runner.setup()
         runners.append(runner)
@@ -194,6 +205,82 @@ async def test_extract_fails_after_wrong_captcha(fakeYifile, monkeypatch):
         await extract("https://www.yifile.com/f/abc123", cookie="", captchaFn=lambda png: "0000")
 
     assert exc.value.reason == "captcha"
+
+
+# ── 提取走代理池：出口失败换出口，用尽回退直连 ──
+
+class _FakeEntry:
+    def __init__(self, url: str):
+        self.url = url
+        self.in_use = False
+
+
+class FakePool:
+    """替身代理池：按序发放出口（测试里全是不通地址，连接立即被拒）。"""
+
+    def __init__(self, urls: list[str]):
+        self._entries = [_FakeEntry(u) for u in urls]
+        self.released: list[tuple[_FakeEntry, bool | None]] = []
+
+    def try_acquire(self, exclude=None):
+        free = [e for e in self._entries if not e.in_use]
+        if not free:
+            return None
+        free[0].in_use = True
+        return free[0]
+
+    def try_acquire_next(self, exclude):
+        free = [e for e in self._entries if not e.in_use and e not in exclude]
+        if not free:
+            return None
+        free[0].in_use = True
+        return free[0]
+
+    def release(self, entry, success):
+        entry.in_use = False
+        self.released.append((entry, success))
+
+
+async def test_extract_rotates_dead_pool_exits_then_falls_back_to_direct(fakeYifile, monkeypatch):
+    base = await fakeYifile(withCaptcha=True, validCode="ZEK5",
+                            captchaPng=SAMPLE_PNG.read_bytes())
+    monkeypatch.setattr(yifile_extract, "YIFILE_ORIGIN", base)
+    monkeypatch.setattr(yifile_extract.random, "uniform", lambda _a, _b: 0.0)
+    # 环境 NO_PROXY 含 127.0.0.1，curl 会对回环目标绕过代理直连、
+    # "死出口"反而请求成功；删掉后代理参数才真正生效
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    pool = FakePool(["http://127.0.0.1:1", "http://127.0.0.1:2"])
+    monkeypatch.setattr(yifile_extract, "getProxyPool", lambda: pool)
+
+    result = await extract("https://www.yifile.com/f/abc123#pw", cookie="", captchaFn=None)
+
+    assert result.dl3 == f"{base}/file"
+    assert [(e.url, s) for e, s in pool.released] == [
+        ("http://127.0.0.1:1", False), ("http://127.0.0.1:2", False)]
+
+
+async def test_extract_uses_pool_exit_and_releases_on_success(fakeYifile, monkeypatch):
+    """池可用时：提取经出口进行，成功后以成功归还出口（信誉累积的前提）。"""
+    base = await fakeYifile(withCaptcha=True, validCode="1234")
+    monkeypatch.setattr(yifile_extract, "YIFILE_ORIGIN", base)
+    monkeypatch.setattr(yifile_extract.random, "uniform", lambda _a, _b: 0.0)
+    # 请求无视代理参数（回环直连到假服务器），替身池只承担"选出口"
+    origRequest = yifile_extract._request
+
+    async def _requestNoProxy(jar, url, **kwargs):
+        kwargs.pop("proxy", None)
+        return await origRequest(jar, url, **kwargs)
+
+    monkeypatch.setattr(yifile_extract, "_request", _requestNoProxy)
+    pool = FakePool(["http://127.0.0.1:1"])
+    monkeypatch.setattr(yifile_extract, "getProxyPool", lambda: pool)
+
+    result = await extract("https://www.yifile.com/f/abc123#pw", cookie="",
+                           captchaFn=lambda png: "1234")
+
+    assert result.dl3 == f"{base}/file"
+    assert [(e.url, s) for e, s in pool.released] == [("http://127.0.0.1:1", True)]
 
 
 # ── 解密步骤 ──
