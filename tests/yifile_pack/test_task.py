@@ -302,6 +302,31 @@ async def test_extract_uses_pool_exit_and_releases_on_success(fakeYifile, monkey
     assert [(e.url, s) for e, s in pool.released] == [("http://127.0.0.1:1", True)]
 
 
+async def test_extract_captcha_failure_releases_neutrally_not_blacklisted(fakeYifile, monkeypatch):
+    """验证码失败（NO|1）：出口可用只是 IP 被 YiFile 标记，中立归还、不标黑，
+    不影响其继续用于直链下载（与网络失败标黑区分开）。"""
+    base = await fakeYifile(withCaptcha=True, validCode="ABCD")
+    monkeypatch.setattr(yifile_extract, "YIFILE_ORIGIN", base)
+    monkeypatch.setattr(yifile_extract, "recognizeCaptcha", lambda png: ("0000", True))  # 错码 -> NO|1
+    monkeypatch.setattr(yifile_extract.random, "uniform", lambda _a, _b: 0.0)
+    # 请求无视代理参数（回环直连到假服务器），出口"可用"：分享页/验证码都能取到
+    origRequest = yifile_extract._request
+
+    async def _requestNoProxy(jar, url, **kwargs):
+        kwargs.pop("proxy", None)
+        return await origRequest(jar, url, **kwargs)
+
+    monkeypatch.setattr(yifile_extract, "_request", _requestNoProxy)
+    pool = FakePool(["http://127.0.0.1:1"])
+    monkeypatch.setattr(yifile_extract, "getProxyPool", lambda: pool)
+
+    with pytest.raises(ExtractError):
+        await extract("https://www.yifile.com/f/abc123#pw", cookie="")
+
+    # 验证码失败 -> 中立归还（None），不是标黑（False）
+    assert [(e.url, s) for e, s in pool.released] == [("http://127.0.0.1:1", None)]
+
+
 # ── 解密步骤 ──
 
 async def test_decrypt_step_decrypts_in_blocks(tmp_path, monkeypatch):

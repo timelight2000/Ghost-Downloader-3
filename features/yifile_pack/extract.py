@@ -272,10 +272,10 @@ async def extract(shareUrl: str, cookie: str) -> ExtractResult:
     无需验证码的分享直接跳过该步。
 
     代理池开启时，提取全程（分享页/验证码/直链）走池出口：验证码从出口 IP 提交，
-    本机 IP 不消耗配额（被标记的本机 IP 即使提交正确码也返回 NO|1）；出口失败
-    标黑后顺延下一个，一直试到池空（每个出口最多试一次：已试出口进 exclude 集
-    不再被抽取）。池开启且出口全部失败时直接报错，不回退本机直连；池关闭时
-    走本机直连。"""
+    本机 IP 不消耗配额（被标记的本机 IP 即使提交正确码也返回 NO|1）。死出口
+    （网络失败）标黑后顺延下一个；验证码失败（出口 IP 被标记）不标黑，因为该
+    标记不影响直链下载（每个出口最多试一次：已试出口进 exclude 集不再被抽取）。
+    池开启且出口全部失败时直接报错，不回退本机直连；池关闭时走本机直连。"""
     parsed = parseShareUrl(shareUrl)
     if parsed is None:
         raise ExtractError("other", "不是 YiFile 分享链接")
@@ -293,11 +293,18 @@ async def extract(shareUrl: str, cookie: str) -> ExtractResult:
             try:
                 result = await _extractOnce(key, password, cookie, entry.url)
             except ExtractError as e:
-                # 出口不可用（网络/验证码）：标黑顺延；invalid/cookie 换出口无意义
+                # invalid/cookie 换出口无意义：中立归还后抛出
                 if e.reason not in ("network", "captcha"):
                     pool.release(entry, None)
                     raise
-                pool.release(entry, False)
+                # 网络失败 = 死/不稳出口：标黑（对直链下载同样无用）。
+                # 验证码失败 = 出口可用，只是其 IP 被 YiFile 针对验证码标记（正确码也 NO|1）：
+                # 这种标记不影响直链下载，故不标黑，避免把仍可用的下载出口误移出池；
+                # 本次提取内 tried 集已保证同一出口不重试。
+                if e.reason == "network":
+                    pool.release(entry, False)
+                else:
+                    pool.release(entry, None)
                 lastError = e
                 logger.warning("YiFile 提取经代理出口失败 ({}, {}): {}，换下一个出口",
                                e.reason, maskProxyUrl(entry.url), e.msg)
