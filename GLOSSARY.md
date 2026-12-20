@@ -373,6 +373,12 @@ _Avoid_: 发版、打包、release（指 App）
 用户最近一次填写的自定义地址独立保存，切换到其他模式再切回时仍在。
 _Avoid_: 与 Proxy Site 混淆
 
+**Proxy Pool**:
+下载与解析连接从中抽取 Proxy 的地址集合，存于 proxy.txt。启动时或手动触发更新：
+从本地 v2rayN 节点库扇出 127.0.0.1 端口，并探测公网代理文件，并发探活后合并覆盖；
+两个来源都探不到可用代理时保留旧文件。
+_Avoid_: 代理列表（UI 标签）
+
 **Headers Preset**:
 可复用的默认 HTTP 请求头集合。当前选中的一份在新建 Task 时作为初始请求头拷贝进 Task；修改或删除预设不影响已有 Task。
 _Avoid_: 默认请求头、header template

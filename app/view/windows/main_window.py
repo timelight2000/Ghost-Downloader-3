@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from app.services.plan import Plan
     from app.services.speed_meter import SpeedMeter
     from app.services.feature_service import FeatureService
+    from app.services.proxy_pool_updater import ProxyPoolUpdater
     from app.services.task_service import TaskService
     from app.services.update_service import UpdateInfo, UpdateService
     from app.view.dialogs.task_draft import TaskDraftDialog
@@ -93,6 +94,7 @@ class MainWindow(MSFluentWindow):
         speedMeter: SpeedMeter,
         coroutineRunner: CoroutineRunner,
         plan: Plan,
+        proxyPoolUpdater: ProxyPoolUpdater,
         updateService: UpdateService | None = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -111,6 +113,7 @@ class MainWindow(MSFluentWindow):
         self._coroutineRunner = coroutineRunner
         self._speedMeter = speedMeter
         self._updateService = updateService
+        self._proxyPoolUpdater = proxyPoolUpdater
         self._plan = plan
         self.setMicaEffectEnabled(False)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -180,7 +183,7 @@ class MainWindow(MSFluentWindow):
         self._showPage("SettingPage", lambda: createSettingPage(
             self._featureService, self._browserService, self._browserListener, self._aria2RpcListener,
             self._coroutineRunner, self._categoryService, self._taskService,
-            self._updateService, parent=self,
+            self._updateService, self._proxyPoolUpdater, parent=self,
         ))
 
     def _normalBackgroundColor(self):

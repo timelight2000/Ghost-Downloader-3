@@ -113,7 +113,7 @@ class LoadingPage(QWidget):
 
 class SettingPage(QWidget):
 
-    def __init__(self, featureService, browserService, browserListener, aria2RpcListener, coroutineRunner, categoryService, taskService, updateService, parent=None):
+    def __init__(self, featureService, browserService, browserListener, aria2RpcListener, coroutineRunner, categoryService, taskService, updateService, proxyPoolUpdater, parent=None):
         super().__init__(parent)
         self._featureService = featureService
         self._browserService = browserService
@@ -123,6 +123,7 @@ class SettingPage(QWidget):
         self._categoryService = categoryService
         self._taskService = taskService
         self._updateService = updateService
+        self._proxyPoolUpdater = proxyPoolUpdater
 
         self.scrollArea = FastScrollArea(self)
         self.container = QWidget(self.scrollArea)
@@ -229,12 +230,39 @@ class SettingPage(QWidget):
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(cfg.proxyPoolPath.value))
         )
         addCardWidget(self.proxyPoolPathCard, self.proxyPoolOpenButton)
+        self.proxyPoolUpdateButton = HyperlinkButton(self.proxyPoolPathCard)
+        self.proxyPoolUpdateButton.setText(self.tr("更新"))
+        self.proxyPoolUpdateButton.setEnabled(not self._proxyPoolUpdater.isRunning)
+        self.proxyPoolUpdateButton.clicked.connect(self._onProxyPoolUpdateClicked)
+        self.proxyPoolUpdater.started.connect(self._onProxyPoolRefreshStarted)
+        self.proxyPoolUpdater.finished.connect(self._onProxyPoolRefreshFinished)
+        addCardWidget(self.proxyPoolPathCard, self.proxyPoolUpdateButton, before=self.proxyPoolOpenButton)
+        self.v2rayNDirCard = LineEditSettingCard(
+            FluentIcon.FOLDER, self.tr("v2rayN 目录"),
+            self.tr("更新代理池时从该目录读取节点库，并启动其自带 xray 把每个节点发布为本地端口"),
+            configItem=cfg.v2rayNDir,
+            placeholder=str(cfg.v2rayNDir.defaultValue),
+        )
+        self.publicProxySourceCard = LineEditSettingCard(
+            FluentIcon.GLOBE, self.tr("公网代理源"),
+            self.tr("每行一个代理的 txt 文件；更新时并发探测，可用代理并入池"),
+            configItem=cfg.publicProxySource,
+            placeholder=str(cfg.publicProxySource.defaultValue),
+        )
+        self.v2rayNPortBaseCard = SpinBoxSettingCard(
+            FluentIcon.COMMAND_PROMPT, self.tr("扇出端口基址"),
+            self.tr("每个本地节点占用一个 127.0.0.1 端口，从该基址向后分配；端口被占用时自动顺延"),
+            configItem=cfg.v2rayNPortBase, singleStep=10, division=1,
+        )
         self.networkGroup.addSettingCards([
             ProxySettingCard(cfg.proxyServer, featureService=self._featureService),
             SwitchSettingCard(FluentIcon.GLOBE, self.tr("代理池"),
                               self.tr("HTTP/HTTPS 下载的每个连接使用代理池中不同的代理，速度不足自动切换；开启后全应用同时只运行一个下载任务"),
                               cfg.proxyPoolEnabled),
             self.proxyPoolPathCard,
+            self.v2rayNDirCard,
+            self.publicProxySourceCard,
+            self.v2rayNPortBaseCard,
             SwitchSettingCard(FluentIcon.CONNECT, self.tr("使用系统 DNS"),
                               self.tr("使用操作系统的 DNS 解析，兼容 TUN、VPN 和代理等网络环境"),
                               cfg.shouldUseSystemDns),
@@ -567,6 +595,23 @@ class SettingPage(QWidget):
         cfg.set(cfg.downloadFolder, path)
         addRecentFolder(cfg.downloadFolder.value)
 
+    def _onProxyPoolUpdateClicked(self) -> None:
+        if not self._proxyPoolUpdater.refresh():
+            InfoBar.info(self.tr("正在更新"), self.tr("代理池正在更新中，请稍候"),
+                         duration=2000, position=InfoBarPosition.BOTTOM_RIGHT, parent=self.window())
+
+    def _onProxyPoolRefreshStarted(self) -> None:
+        self.proxyPoolUpdateButton.setEnabled(False)
+
+    def _onProxyPoolRefreshFinished(self, ok: bool, message: str) -> None:
+        self.proxyPoolUpdateButton.setEnabled(True)
+        if ok:
+            InfoBar.success(self.tr("代理池已更新"), message,
+                            duration=4000, position=InfoBarPosition.BOTTOM_RIGHT, parent=self.window())
+        else:
+            InfoBar.warning(self.tr("代理池更新失败"), message,
+                            duration=6000, position=InfoBarPosition.BOTTOM_RIGHT, parent=self.window())
+
     def _showRestartTooltip(self) -> None:
         InfoBar.success(self.tr("已配置"), self.tr("重启软件后生效"), duration=1500, parent=self)
 
@@ -766,10 +811,11 @@ class SettingPage(QWidget):
 
 def createSettingPage(
     featureService, browserService, browserListener, aria2RpcListener,
-    coroutineRunner, categoryService, taskService, updateService, parent=None,
+    coroutineRunner, categoryService, taskService, updateService, proxyPoolUpdater,
+    parent=None,
 ) -> QWidget:
     page = SettingPage(
         featureService, browserService, browserListener, aria2RpcListener,
-        coroutineRunner, categoryService, taskService, updateService,
+        coroutineRunner, categoryService, taskService, updateService, proxyPoolUpdater,
     )
     return LoadingPage(page, page.buildSteps(), parent=parent)

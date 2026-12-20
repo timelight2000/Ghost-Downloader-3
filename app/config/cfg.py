@@ -9,7 +9,7 @@ from re import compile
 from urllib.parse import urlsplit
 
 from app.config.serializers import PathSerializer
-from app.config.paths import APP_DATA_DIR, DOWNLOAD_DIR
+from app.config.paths import APP_DATA_DIR, DOWNLOAD_DIR, EXECUTABLE_DIR
 from app.i18n import N
 from qfluentwidgets import (
     QConfig,
@@ -27,6 +27,10 @@ from qfluentwidgets import (
 
 from app.platform.android import IS_ANDROID
 from app.platform.proxy import loadSystemProxies
+
+# 代理池更新来源目录：myproxy 随项目部署，取项目根的同级目录
+# （Path(".").parent 仍是 "."，必须先 resolve 再取 parent）
+MYPROXY_DIR = EXECUTABLE_DIR.resolve().parent / "myproxy"
 
 BASE_HEADERS = {
     "accept-encoding": "deflate, br, gzip",
@@ -279,6 +283,13 @@ class Config(QConfig):
     proxyPoolPath = ConfigItem(
         "GeneralDownload", "ProxyPoolPath", str(APP_DATA_DIR / "proxy.txt"),
     )
+    v2rayNDir = ConfigItem(
+        "GeneralDownload", "V2rayNDir", str(MYPROXY_DIR / "v2rayN-windows-64"),
+    )
+    publicProxySource = ConfigItem(
+        "GeneralDownload", "PublicProxySource", str(MYPROXY_DIR / "proxy-pool" / "proxy.txt"),
+    )
+    v2rayNPortBase = RangeConfigItem("GeneralDownload", "V2rayNPortBase", 11400, RangeValidator(1024, 65535))
 
     # 分类
     isCategoryEnabled = ConfigItem("Category", "EnableCategory", False, BoolValidator())

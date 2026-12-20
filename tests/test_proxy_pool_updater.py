@@ -1,0 +1,547 @@
+"""代理池更新：节点读取、xray 配置、端口分配、探测、进程生命周期与整体刷新。
+
+xray 二进制与真实 v2rayN 库是 Windows 专属环境依赖，本文件不依赖它们：
+进程生命周期用真实长驻进程（ping/sleep）驱动，探测用回环上的真实
+HTTP 代理与 startServer 充当远端；真实扇出链路在开发机上冒烟验证。
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import select
+import socket
+import sqlite3
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from aiohttp import web
+
+from app.config.cfg import cfg
+from app.services import proxy_pool_updater as ppu
+from app.services.proxy_pool_updater import (
+    ProxyPoolUpdater,
+    V2raynNode,
+    XrayMember,
+    allocatePorts,
+    buildXrayConfig,
+    ensureXray,
+    isPortFree,
+    isXrayAlive,
+    loadV2raynNodes,
+    parseProbeOutput,
+    parseProxyLine,
+    probeProxy,
+    proxyCurlArgs,
+    refreshPool,
+    startXray,
+    stopXray,
+    waitPorts,
+)
+
+DB_COLUMNS = ("IndexId", "ConfigType", "Address", "Port", "Username", "Password",
+              "Network", "Security", "StreamSecurity", "Sni", "Alpn", "Flow",
+              "Fingerprint", "PublicKey", "ShortId", "SpiderX", "Mldsa65Verify",
+              "RequestHost", "Path", "AllowInsecure", "ProtoExtra", "Remarks")
+
+
+def buildV2raynDb(dbFile: Path, nodes: list[dict]) -> None:
+    """建 v2rayN 格式的库；nodes 为字段字典列表，IndexId 从 1 起。"""
+    connection = sqlite3.connect(dbFile)
+    connection.execute(
+        "CREATE TABLE ProfileItem (" + ", ".join(
+            f"{c} INTEGER PRIMARY KEY" if c == "IndexId" else f"{c} TEXT"
+            for c in DB_COLUMNS) + ")")
+    connection.execute(
+        "CREATE TABLE ProfileExItem (IndexId INTEGER PRIMARY KEY, Delay REAL, Speed REAL, "
+        "Sort INTEGER, Message TEXT, IpInfo TEXT)")
+    for i, node in enumerate(nodes, start=1):
+        values = {c: "" for c in DB_COLUMNS}
+        values.update(node)
+        values["IndexId"] = i
+        connection.execute(
+            f"INSERT INTO ProfileItem VALUES ({', '.join('?' * len(DB_COLUMNS))})",
+            tuple(values[c] for c in DB_COLUMNS))
+        connection.execute(
+            "INSERT INTO ProfileExItem (IndexId, Speed) VALUES (?, ?)", (i, node.get("Speed", 0)))
+    connection.commit()
+    connection.close()
+
+
+def node(ct: int, **kwargs) -> V2raynNode:
+    return V2raynNode(indexId=1, ct=ct, addr="a.example", port=443, **kwargs)
+
+
+def freePort() -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def longRunningCommand() -> list[str]:
+    """与 conftest startProgram 相同的真实长驻命令。"""
+    if sys.platform == "win32":
+        exe = Path(os.environ["SystemRoot"]) / "System32" / "PING.EXE"
+        return [str(exe), "-n", "60", "127.0.0.1"]
+    return ["sleep", "60"]
+
+
+def waitForDead(pid: int, timeout: float = 3.0) -> None:
+    deadline = time.time() + timeout
+    while isXrayAlive(pid) and time.time() < deadline:
+        time.sleep(0.1)
+
+
+class LoopbackHttpProxy:
+    """最小 HTTP 代理：只转发绝对 URI，测试里充当公网代理。"""
+
+    def __init__(self):
+        self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._server.bind(("127.0.0.1", 0))
+        self._server.listen(16)
+        self.port = self._server.getsockname()[1]
+        self._thread = threading.Thread(target=self.acceptLoop, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError):
+            self._server.close()
+
+    def acceptLoop(self) -> None:
+        while True:
+            try:
+                client, _ = self._server.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.handle, args=(client,), daemon=True).start()
+
+    def handle(self, client: socket.socket) -> None:
+        target = None
+        try:
+            request = b""
+            while b"\r\n\r\n" not in request:
+                chunk = client.recv(65536)
+                if not chunk:
+                    return
+                request += chunk
+            method, absoluteUrl, _ = request.split(b"\r\n", 1)[0].decode("latin1").split(" ", 2)
+            hostPort, sep, path = absoluteUrl.split("//", 1)[1].partition("/")
+            path = sep + path or "/"
+            host, _, port = hostPort.partition(":")
+            target = socket.create_connection((host, int(port or 80)), timeout=5)
+            replaced = request.replace(absoluteUrl.encode("latin1"), path.encode("latin1"), 1)
+            target.sendall(replaced)
+            self.pipe(client, target)
+        except Exception:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                client.close()
+            if target is not None:
+                with contextlib.suppress(OSError):
+                    target.close()
+
+    @staticmethod
+    def pipe(a: socket.socket, b: socket.socket) -> None:
+        sockets = [a, b]
+        while True:
+            ready, _, _ = select.select(sockets, [], [], 10)
+            if not ready:
+                return
+            for sock in ready:
+                with contextlib.suppress(OSError):
+                    data = sock.recv(65536)
+                if not data:
+                    return
+                (b if sock is a else a).sendall(data)
+
+
+@pytest.fixture
+def loopbackProxy():
+    proxy = LoopbackHttpProxy()
+    yield proxy
+    proxy.close()
+
+
+async def okHandler(request):
+    return web.Response(text="ok")
+
+
+class BackgroundHttpServer:
+    """独立事件循环线程上的 aiohttp 回环服务器。
+
+    探测经外部进程 curl 完成：若服务器与 curl 同线程，
+    同步的 subprocess.run 会阻塞事件循环，服务器无法应答。
+    """
+
+    def __init__(self):
+        self._loop = asyncio.new_event_loop()
+        self._ready = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        assert self._ready.wait(10), "后台服务器未就绪"
+
+    def _run(self) -> None:
+        asyncio.set_event_loop(self._loop)
+        self._loop.run_until_complete(self._serveForever())
+
+    async def _serveForever(self) -> None:
+        # 单协程内完成启动与常驻：Windows proactor 循环不允许
+        # run_until_complete 之后再 run_forever
+        app = web.Application()
+        app.router.add_get("/{path:.*}", okHandler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        self.port = runner.addresses[0][1]
+        self._ready.set()
+        self._stopEvent = asyncio.Event()
+        try:
+            await self._stopEvent.wait()
+        finally:
+            await runner.cleanup()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/file"
+
+    def close(self) -> None:
+        self._loop.call_soon_threadsafe(self._stopEvent.set)
+        self._thread.join(5)
+
+
+@pytest.fixture
+def httpServer():
+    server = BackgroundHttpServer()
+    yield server
+    server.close()
+
+
+def freeRunBase(count: int = 1) -> int:
+    """找一段连续空闲端口，返回首口（缩小测试与系统分配端口的竞态窗口）。"""
+    port = freePort()
+    while not all(isPortFree(p) for p in range(port, port + count)):
+        port += 1
+    return port
+
+
+# ============================================================ 节点读取
+
+def test_load_nodes_returns_all_without_speed_filter(tmp_path):
+    dbFile = tmp_path / "guiNDB.db"
+    buildV2raynDb(dbFile, [
+        {"ConfigType": 1, "Address": "a.example", "Port": "443", "Password": "u1", "Remarks": "n1", "Speed": 0},
+        {"ConfigType": 5, "Address": "b.example", "Port": "8443", "Password": "u2", "Remarks": "n2", "Speed": 12.5},
+        {"ConfigType": 99, "Address": "c.example", "Port": "443", "Remarks": "n3", "Speed": 9.0},
+    ])
+    nodes = loadV2raynNodes(dbFile)
+    assert [n.indexId for n in nodes] == [1, 2, 3]
+    assert [n.isSupported for n in nodes] == [True, True, False]
+    assert nodes[0].addr == "a.example"
+    assert nodes[0].port == 443
+    assert nodes[0].password == "u1"
+    assert nodes[1].remarks == "n2"
+
+
+def test_load_nodes_reads_db_while_v2rayn_holds_it(tmp_path):
+    """v2rayN 运行中持有库锁时，更新仍要能读到节点。"""
+    dbFile = tmp_path / "guiNDB.db"
+    buildV2raynDb(dbFile, [{"ConfigType": 1, "Address": "a.example", "Port": "443", "Remarks": "n1"}])
+    holder = sqlite3.connect(dbFile)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        nodes = loadV2raynNodes(dbFile)
+    finally:
+        holder.rollback()
+        holder.close()
+    assert len(nodes) == 1
+
+
+# ============================================================ xray 配置
+
+def test_build_config_maps_each_port_to_one_node():
+    members = [XrayMember(node(1, password="id1"), "n1", 11400),
+               XrayMember(node(5, password="id2"), "n2", 11401)]
+    config, error = buildXrayConfig(members)
+    assert error is None
+    assert [i["port"] for i in config["inbounds"]] == [11400, 11401]
+    assert all(i["protocol"] == "mixed" and i["listen"] == "127.0.0.1" for i in config["inbounds"])
+    assert [(r["inboundTag"], r["outboundTag"]) for r in config["routing"]["rules"]] == [
+        ("in0", "out0"), ("in1", "out1")]
+    assert [o["protocol"] for o in config["outbounds"]] == ["vmess", "vless", "freedom", "blackhole"]
+
+
+def test_build_config_supports_each_protocol():
+    cases = [(1, "vmess"), (3, "shadowsocks"), (4, "socks"), (5, "vless"), (6, "trojan"), (7, "hysteria2")]
+    for ct, protocol in cases:
+        config, error = buildXrayConfig([XrayMember(node(ct, password="id"), "n", 11400)])
+        assert error is None, (ct, error)
+        assert config["outbounds"][0]["protocol"] == protocol
+
+
+def test_build_config_vless_reality_fills_flow_and_key():
+    n = node(5, password="id", network="raw", publicKey="pk", sni="sni.example")
+    config, error = buildXrayConfig([XrayMember(n, "n", 11400)])
+    assert error is None
+    outbound = config["outbounds"][0]
+    assert outbound["settings"]["flow"] == "xtls-rprx-vision"
+    assert outbound["streamSettings"]["security"] == "reality"
+    assert outbound["streamSettings"]["realitySettings"]["publicKey"] == "pk"
+
+
+def test_build_config_ws_carries_path_and_host():
+    n = node(1, password="id", network="ws", path="/ray", requestHost="h.example",
+             security="tls", sni="sni.example")
+    config, error = buildXrayConfig([XrayMember(n, "n", 11400)])
+    assert error is None
+    stream = config["outbounds"][0]["streamSettings"]
+    assert stream["wsSettings"] == {"path": "/ray", "headers": {"Host": "h.example"}}
+    assert stream["tlsSettings"]["serverName"] == "sni.example"
+
+
+def test_build_config_rejects_unknown_protocol():
+    config, error = buildXrayConfig([XrayMember(node(99), "bad", 11400)])
+    assert config is None
+    assert "协议不支持" in error
+
+
+# ============================================================ 端口
+
+def test_allocate_ports_takes_sequential_free_range():
+    base = freeRunBase(3)
+    assert allocatePorts(base, 3) == [base, base + 1, base + 2]
+
+
+def test_allocate_ports_skips_busy_port():
+    base = freeRunBase(3)
+    busy = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    busy.bind(("127.0.0.1", base))
+    busy.listen(1)
+    try:
+        assert allocatePorts(base, 2) == [base + 1, base + 2]
+    finally:
+        busy.close()
+
+
+def test_wait_ports_reports_listening_port():
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+    try:
+        assert waitPorts([port, freePort()], 1.0) == [port]
+    finally:
+        server.close()
+
+
+# ============================================================ 探测
+
+def test_proxy_curl_args_per_scheme():
+    assert proxyCurlArgs("http://1.2.3.4:8080") == ["--proxy", "http://1.2.3.4:8080"]
+    assert proxyCurlArgs("https://1.2.3.4:8443") == ["--proxy", "https://1.2.3.4:8443"]
+    assert proxyCurlArgs("socks5://1.2.3.4:1080") == ["--socks5-hostname", "1.2.3.4:1080"]
+    assert proxyCurlArgs("socks5h://1.2.3.4:1080") == ["--socks5-hostname", "1.2.3.4:1080"]
+    assert proxyCurlArgs("socks4a://1.2.3.4:1080") == ["--socks4a", "1.2.3.4:1080"]
+    assert proxyCurlArgs("ftp://1.2.3.4:21") == []
+
+
+def test_parse_probe_output():
+    assert parseProbeOutput(b'"93.184.216.34"\n200') == (True, "93.184.216.34")
+    assert parseProbeOutput(b'{"ip":"93.184.216.34"}\n200') == (True, "93.184.216.34")
+    assert parseProbeOutput(b"ok\n204") == (True, None)
+    assert parseProbeOutput(b"forbidden\n403") == (False, None)
+    assert parseProbeOutput(b"") == (False, None)
+
+
+def test_probe_proxy_live_reports_alive(loopbackProxy, httpServer):
+    alive, _ = probeProxy(f"http://127.0.0.1:{loopbackProxy.port}", 8.0, httpServer.url)
+    assert alive
+
+
+def test_probe_proxy_dead_reports_dead(httpServer):
+    alive, _ = probeProxy(f"http://127.0.0.1:{freePort()}", 3.0, httpServer.url)
+    assert not alive
+
+
+# ============================================================ 代理行解析
+
+def test_parse_proxy_line_accepts_pool_formats():
+    assert parseProxyLine("http://1.2.3.4:8080") == "http://1.2.3.4:8080"
+    assert parseProxyLine("1.2.3.4:8080") == "http://1.2.3.4:8080"
+    assert parseProxyLine("1.2.3.4:8080:u:p") == "http://u:p@1.2.3.4:8080"
+    assert parseProxyLine("socks5://1.2.3.4:1080") == "socks5://1.2.3.4:1080"
+    assert parseProxyLine("# 注释") is None
+    assert parseProxyLine("") is None
+    assert parseProxyLine("not-a-proxy") is None
+
+
+# ============================================================ xray 进程
+
+def test_start_xray_launches_process_and_reports_pid(tmp_path):
+    pid = startXray(longRunningCommand(), tmp_path / "xray" / "xray.log")
+    assert pid is not None
+    try:
+        assert isXrayAlive(pid)
+        assert (tmp_path / "xray" / "xray.log").is_file()
+    finally:
+        stopXray(pid)
+        waitForDead(pid)
+    assert not isXrayAlive(pid)
+
+
+def test_start_xray_missing_binary_returns_none(tmp_path):
+    assert startXray([str(tmp_path / "nope.exe"), "run"], tmp_path / "log.txt") is None
+
+
+def ensureWithFakeXray(xrayDir: Path, nodes: list[V2raynNode], portBase: int):
+    def start(configFile):
+        return startXray(longRunningCommand(), xrayDir / "xray.log")
+    return ensureXray(nodes, xrayDir / "xray.exe", xrayDir, portBase, start=start)
+
+
+def manifestPid(xrayDir: Path) -> int:
+    return ppu.loadManifest(xrayDir / "manifest.json").pid
+
+
+def test_ensure_xray_reuses_live_process(tmp_path):
+    xrayDir = tmp_path / "xray"
+    nodes = [V2raynNode(1, 1, "a.example", 443, remarks="n1"),
+             V2raynNode(2, 5, "b.example", 8443, password="id", remarks="n2")]
+    try:
+        members, reused = ensureWithFakeXray(xrayDir, nodes, freePort())
+        assert reused is False
+        firstPid = manifestPid(xrayDir)
+        members2, reused2 = ensureWithFakeXray(xrayDir, nodes, freePort())
+        assert reused2 is True
+        assert [m.localPort for m in members2] == [m.localPort for m in members]
+        assert manifestPid(xrayDir) == firstPid
+    finally:
+        stopXray(manifestPid(xrayDir))
+        waitForDead(manifestPid(xrayDir))
+
+
+def test_ensure_xray_restarts_when_nodes_change(tmp_path):
+    xrayDir = tmp_path / "xray"
+    first = [V2raynNode(1, 1, "a.example", 443, remarks="n1")]
+    second = [V2raynNode(2, 5, "b.example", 8443, password="id", remarks="n2")]
+    try:
+        _, reused = ensureWithFakeXray(xrayDir, first, freePort())
+        assert reused is False
+        oldPid = manifestPid(xrayDir)
+        _, reused2 = ensureWithFakeXray(xrayDir, second, freePort())
+        assert reused2 is False
+        newPid = manifestPid(xrayDir)
+        assert newPid != oldPid
+        waitForDead(oldPid)
+        assert not isXrayAlive(oldPid)
+    finally:
+        stopXray(manifestPid(xrayDir))
+        waitForDead(manifestPid(xrayDir))
+
+
+def test_ensure_xray_recovers_stale_manifest(tmp_path):
+    xrayDir = tmp_path / "xray"
+    xrayDir.mkdir()
+    stalePid = 999999
+    ppu.saveTextAtomically(xrayDir / "manifest.json",
+                           json.dumps({"pid": stalePid, "nodeIds": [1], "ports": [11400]}))
+    nodes = [V2raynNode(1, 1, "a.example", 443, remarks="n1")]
+    try:
+        _, reused = ensureWithFakeXray(xrayDir, nodes, freePort())
+        assert reused is False
+        assert manifestPid(xrayDir) != stalePid
+    finally:
+        stopXray(manifestPid(xrayDir))
+        waitForDead(manifestPid(xrayDir))
+
+
+# ============================================================ 整体刷新
+
+def test_refresh_pool_merges_live_proxies(tmp_path, loopbackProxy, httpServer):
+    """刷新后池文件只剩探活的代理：本地扇出源缺失时跳过并告警。"""
+    target = httpServer.url
+    dead = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    dead.bind(("127.0.0.1", 0))
+    dead.listen(0)
+    deadPort = dead.getsockname()[1]
+    sourceFile = tmp_path / "source.txt"
+    sourceFile.write_text(
+        "# 注释行\n"
+        f"http://127.0.0.1:{loopbackProxy.port}\n"
+        f"http://127.0.0.1:{deadPort}\n"
+        f"http://127.0.0.1:{loopbackProxy.port}\n"
+        "not-a-proxy\n",
+        encoding="utf-8")
+    poolFile = tmp_path / "pool" / "proxy.txt"
+    poolFile.parent.mkdir()
+    poolFile.write_text("stale content", encoding="utf-8")
+    try:
+        result = refreshPool(tmp_path / "v2rayn-missing", sourceFile, poolFile,
+                             tmp_path / "xray", 11400, probeTarget=target, publicTimeout=5.0)
+    finally:
+        dead.close()
+    proxies = [line for line in poolFile.read_text(encoding="utf-8").splitlines()
+               if line and not line.startswith("#")]
+    assert proxies == [f"http://127.0.0.1:{loopbackProxy.port}"]
+    assert result.publicTotal == 2
+    assert result.publicAlive == 1
+    assert result.localTotal == 0
+    assert result.isPoolSaved
+    assert any("v2rayN 目录不存在" in w for w in result.warnings)
+
+
+def test_refresh_pool_keeps_pool_when_nothing_alive(tmp_path, httpServer):
+    """两个来源都探不到可用代理时，旧池文件原样保留。"""
+    target = httpServer.url
+    dead = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    dead.bind(("127.0.0.1", 0))
+    dead.listen(0)
+    deadPort = dead.getsockname()[1]
+    sourceFile = tmp_path / "source.txt"
+    sourceFile.write_text(f"http://127.0.0.1:{deadPort}\n", encoding="utf-8")
+    poolFile = tmp_path / "proxy.txt"
+    poolFile.write_text("precious old pool", encoding="utf-8")
+    try:
+        result = refreshPool(tmp_path / "v2rayn-missing", sourceFile, poolFile,
+                             tmp_path / "xray", 11400, probeTarget=target, publicTimeout=3.0)
+    finally:
+        dead.close()
+    assert not result.isPoolSaved
+    assert poolFile.read_text(encoding="utf-8") == "precious old pool"
+    assert any("保留现有池文件" in w for w in result.warnings)
+
+
+# ============================================================ Actor
+
+def test_updater_refresh_reports_result(config, tmp_path, qtbot):
+    cfg.v2rayNDir.value = str(tmp_path / "v2rayn-missing")
+    cfg.publicProxySource.value = str(tmp_path / "source-missing.txt")
+    cfg.proxyPoolPath.value = str(tmp_path / "pool" / "proxy.txt")
+    updater = ProxyPoolUpdater(tmp_path / "xray")
+    result = []
+    updater.finished.connect(lambda ok, message: result.append((ok, message)))
+    with qtbot.waitSignal(updater.finished, timeout=15000):
+        assert updater.refresh()
+        assert not updater.refresh()  # 重入被忽略
+    ok, message = result[0]
+    assert not ok
+    assert "v2rayN 目录不存在" in message
+
+
+def test_updater_shutdown_stops_own_xray(tmp_path):
+    xrayDir = tmp_path / "xray"
+    xrayDir.mkdir()
+    pid = startXray(longRunningCommand(), xrayDir / "xray.log")
+    ppu.saveTextAtomically(xrayDir / "manifest.json",
+                           json.dumps({"pid": pid, "nodeIds": [1], "ports": [11400]}))
+    ProxyPoolUpdater(xrayDir).shutdown()
+    waitForDead(pid)
+    assert not isXrayAlive(pid)

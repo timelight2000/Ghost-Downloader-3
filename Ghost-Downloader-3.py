@@ -102,6 +102,9 @@ def startApp(application: Application, primaryInstance: PrimaryInstance, isSilen
 
     updateService = UpdateService(coroutineRunner)
 
+    from app.services.proxy_pool_updater import ProxyPoolUpdater
+    proxyPoolUpdater = ProxyPoolUpdater(APP_DATA_DIR / "proxy_pool_xray")
+
     from app.services.plan import Plan
     plan = Plan(allCompleted=lambda: taskService.runningCount() == 0)
     taskService.tasksAllCompleted.connect(plan.trigger)
@@ -136,7 +139,7 @@ def startApp(application: Application, primaryInstance: PrimaryInstance, isSilen
     def createWindow() -> MainWindow:
         nonlocal window
         from app.view.windows.main_window import MainWindow
-        window = MainWindow(taskService, featureService, browserService, engine.browserListener, engine.aria2RpcListener, engine.categoryService, speedMeter, coroutineRunner, plan, updateService)
+        window = MainWindow(taskService, featureService, browserService, engine.browserListener, engine.aria2RpcListener, engine.categoryService, speedMeter, coroutineRunner, plan, proxyPoolUpdater, updateService)
         window.destroyed.connect(onWindowDestroyed)
         return window
 
@@ -293,12 +296,27 @@ def startApp(application: Application, primaryInstance: PrimaryInstance, isSilen
     updateService.changed.connect(onUpdateChanged)
     checkUpdateAtStartup(updateService)
 
+    def onProxyPoolRefreshFinished(ok: bool, message: str):
+        if window is None:
+            return
+        from qfluentwidgets import InfoBar, InfoBarPosition
+        if ok:
+            InfoBar.success(application.translate("ProxyPool", "代理池已更新"), message,
+                            duration=4000, position=InfoBarPosition.BOTTOM_RIGHT, parent=window)
+        else:
+            InfoBar.warning(application.translate("ProxyPool", "代理池更新失败"), message,
+                            duration=6000, position=InfoBarPosition.BOTTOM_RIGHT, parent=window)
+
+    proxyPoolUpdater.finished.connect(onProxyPoolRefreshFinished)
+    proxyPoolUpdater.refresh()
+
     def onTerminated() -> None:
         with suppress(RuntimeError):
             application.aboutToQuit.disconnect(updateService.apply)
 
     application.aboutToQuit.connect(notifier.close)
     application.aboutToQuit.connect(engine.stop)
+    application.aboutToQuit.connect(proxyPoolUpdater.shutdown)
     application.aboutToQuit.connect(updateService.apply)
     application.aboutToQuit.connect(coroutineRunner.stop)
     application.terminated.connect(onTerminated)
