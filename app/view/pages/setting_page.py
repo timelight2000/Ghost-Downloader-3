@@ -234,8 +234,8 @@ class SettingPage(QWidget):
         self.proxyPoolUpdateButton.setText(self.tr("更新"))
         self.proxyPoolUpdateButton.setEnabled(not self._proxyPoolUpdater.isRunning)
         self.proxyPoolUpdateButton.clicked.connect(self._onProxyPoolUpdateClicked)
-        self.proxyPoolUpdater.started.connect(self._onProxyPoolRefreshStarted)
-        self.proxyPoolUpdater.finished.connect(self._onProxyPoolRefreshFinished)
+        self._proxyPoolUpdater.started.connect(self._onProxyPoolRefreshStarted)
+        self._proxyPoolUpdater.finished.connect(self._onProxyPoolRefreshFinished)
         addCardWidget(self.proxyPoolPathCard, self.proxyPoolUpdateButton, before=self.proxyPoolOpenButton)
         self.v2rayNDirCard = LineEditSettingCard(
             FluentIcon.FOLDER, self.tr("v2rayN 目录"),
