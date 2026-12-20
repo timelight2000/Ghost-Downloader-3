@@ -5,7 +5,7 @@ import threading
 from loguru import logger
 
 # OCR 依赖（rapidocr-onnxruntime / opencv-python / numpy，见 pyproject.toml）
-# 缺失时优雅降级：recognizeCaptcha 返回 (None, False)，extract 回退人工输入
+# 缺失时优雅降级：recognizeCaptcha 返回 (None, False)，extract 换图重试后报识别失败
 try:
     import cv2
     import numpy as np
@@ -104,7 +104,7 @@ def recognizeCaptcha(png: bytes) -> tuple[str | None, bool]:
     1x 漏字时用 6x/10x 补位。
 
     返回 (4 位大写字母数字, 1x 独立给出完整 4 位)；
-    无可用结果、依赖缺失或推理异常时返回 (None, False)，调用方回退人工输入。
+    无可用结果、依赖缺失或推理异常时返回 (None, False)，调用方换图重试后报识别失败。
     """
     if cv2 is None or np is None:
         return None, False

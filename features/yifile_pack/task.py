@@ -31,7 +31,6 @@ def toExtractTaskError(error: ExtractError) -> TaskError:
         "invalid": N("TaskErrors", "分享链接无效或已失效"),
         "cookie": N("TaskErrors", "YiFile Cookie 未配置或已失效：请在浏览器打开分享页，从请求头复制 Cookie 粘贴到设置"),
         "network": N("TaskErrors", "分享页获取失败：{detail}"),
-        "aborted": N("TaskErrors", "{detail}"),
         "captcha": N("TaskErrors", "{detail}"),
         "other": N("TaskErrors", "{detail}"),
     }
@@ -71,14 +70,13 @@ class YifileTask(Task):
         await super().run(reportSpeed, waitForSpeedLimit)
 
     async def resolveDirectLink(self) -> None:
-        """后台解析分享直链：分享页 ->（验证码）-> 直链 -> 探测，
+        """后台解析分享直链：分享页 ->（验证码：本地 OCR 自动识别）-> 直链 -> 探测，
         并更新任务名、大小与下载步骤；直链接力过期时由 _onLinkError 复用换新续传。"""
-        from .captcha_dialog import askCaptcha
         from .config import yifileConfig
         from .extract import extract
 
         try:
-            result = await extract(self.url, yifileConfig.cookie.value, askCaptcha)
+            result = await extract(self.url, yifileConfig.cookie.value)
         except ExtractError as e:
             raise toExtractTaskError(e) from e
         download = self.downloadStep

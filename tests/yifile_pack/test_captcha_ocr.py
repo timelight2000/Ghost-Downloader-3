@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import pytest
 
-from tests.yifile_pack.test_task import PNG, SAMPLE_PNG, fakeYifile
+from tests.yifile_pack.test_task import SAMPLE_PNG, fakeYifile
 from yifile_pack import extract as yifile_extract
 from yifile_pack.captcha_ocr import recognizeCaptcha
 from yifile_pack.extract import ExtractError, extract
@@ -40,31 +40,16 @@ def test_recognize_invalid_png_returns_none():
     assert recognizeCaptcha(b"not a png") == (None, False)
 
 
-# ── 提取流程：OCR 优先，人工对话框兜底 ──
+# ── 提取流程：验证码全程 OCR 自动识别，无人工输入 ──
 
-async def test_extract_submits_ocr_code_without_dialog(fakeYifile, monkeypatch):
+async def test_extract_submits_ocr_code(fakeYifile, monkeypatch):
     base = await fakeYifile(withCaptcha=True, validCode="ZEK5",
                             captchaPng=SAMPLE_PNG.read_bytes())
     monkeypatch.setattr(yifile_extract, "YIFILE_ORIGIN", base)
 
-    result = await extract("https://www.yifile.com/f/abc123#pw", cookie="", captchaFn=None)
+    result = await extract("https://www.yifile.com/f/abc123#pw", cookie="")
 
     assert result.dl3 == f"{base}/file"
-
-
-async def test_extract_falls_back_to_dialog_when_ocr_has_no_result(fakeYifile, monkeypatch):
-    base = await fakeYifile(withCaptcha=True, validCode="1234", captchaPng=PNG)
-    monkeypatch.setattr(yifile_extract, "YIFILE_ORIGIN", base)
-    seen: list[bytes] = []
-
-    def dialog(png: bytes) -> str:
-        seen.append(png)
-        return "1234"
-
-    result = await extract("https://www.yifile.com/f/abc123#pw", cookie="", captchaFn=dialog)
-
-    assert result.dl3 == f"{base}/file"
-    assert seen == [PNG]
 
 
 async def test_extract_gives_up_after_three_wrong_ocr_codes(fakeYifile, monkeypatch):
@@ -73,6 +58,6 @@ async def test_extract_gives_up_after_three_wrong_ocr_codes(fakeYifile, monkeypa
     monkeypatch.setattr(yifile_extract, "YIFILE_ORIGIN", base)
 
     with pytest.raises(ExtractError) as exc:
-        await extract("https://www.yifile.com/f/abc123", cookie="", captchaFn=None)
+        await extract("https://www.yifile.com/f/abc123", cookie="")
 
     assert exc.value.reason == "captcha"

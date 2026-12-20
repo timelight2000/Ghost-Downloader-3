@@ -169,7 +169,7 @@ async def test_extract_without_captcha_returns_direct_link(fakeYifile, monkeypat
     base = await fakeYifile()
     monkeypatch.setattr(yifile_extract, "YIFILE_ORIGIN", base)
 
-    result = await extract("https://www.yifile.com/f/abc123#pw-1", cookie="", captchaFn=None)
+    result = await extract("https://www.yifile.com/f/abc123#pw-1", cookie="")
 
     assert result.dl3 == f"{base}/down-v2.html?dc=1"
     assert result.name == "sample.7z"
@@ -177,33 +177,37 @@ async def test_extract_without_captcha_returns_direct_link(fakeYifile, monkeypat
     assert result.password == "pw-1"
 
 
-async def test_extract_captcha_flow_posts_code_and_returns_direct_link(fakeYifile, monkeypatch):
+async def test_extract_captcha_flow_posts_ocr_code_and_returns_direct_link(fakeYifile, monkeypatch):
     base = await fakeYifile(withCaptcha=True)
     monkeypatch.setattr(yifile_extract, "YIFILE_ORIGIN", base)
+    monkeypatch.setattr(yifile_extract, "recognizeCaptcha", lambda png: ("1234", True))
+    monkeypatch.setattr(yifile_extract.random, "uniform", lambda _a, _b: 0.0)
 
-    result = await extract("https://www.yifile.com/f/abc123#pw-1", cookie="",
-                           captchaFn=lambda png: "1234")
+    result = await extract("https://www.yifile.com/f/abc123#pw-1", cookie="")
 
     assert result.dl3 == f"{base}/file"
     assert result.name == "sample.7z"
 
 
-async def test_extract_aborts_when_user_gives_up(fakeYifile, monkeypatch):
+async def test_extract_fails_when_ocr_has_no_result(fakeYifile, monkeypatch):
     base = await fakeYifile(withCaptcha=True)
     monkeypatch.setattr(yifile_extract, "YIFILE_ORIGIN", base)
+    monkeypatch.setattr(yifile_extract, "recognizeCaptcha", lambda png: (None, False))
 
     with pytest.raises(ExtractError) as exc:
-        await extract("https://www.yifile.com/f/abc123", cookie="", captchaFn=lambda png: None)
+        await extract("https://www.yifile.com/f/abc123", cookie="")
 
-    assert exc.value.reason == "aborted"
+    assert exc.value.reason == "captcha"
 
 
 async def test_extract_fails_after_wrong_captcha(fakeYifile, monkeypatch):
     base = await fakeYifile(withCaptcha=True)
     monkeypatch.setattr(yifile_extract, "YIFILE_ORIGIN", base)
+    monkeypatch.setattr(yifile_extract, "recognizeCaptcha", lambda png: ("0000", True))
+    monkeypatch.setattr(yifile_extract.random, "uniform", lambda _a, _b: 0.0)
 
     with pytest.raises(ExtractError) as exc:
-        await extract("https://www.yifile.com/f/abc123", cookie="", captchaFn=lambda png: "0000")
+        await extract("https://www.yifile.com/f/abc123", cookie="")
 
     assert exc.value.reason == "captcha"
 
@@ -254,7 +258,7 @@ async def test_extract_rotates_dead_pool_exits_then_falls_back_to_direct(fakeYif
     pool = FakePool(["http://127.0.0.1:1", "http://127.0.0.1:2"])
     monkeypatch.setattr(yifile_extract, "getProxyPool", lambda: pool)
 
-    result = await extract("https://www.yifile.com/f/abc123#pw", cookie="", captchaFn=None)
+    result = await extract("https://www.yifile.com/f/abc123#pw", cookie="")
 
     assert result.dl3 == f"{base}/file"
     assert [(e.url, s) for e, s in pool.released] == [
@@ -274,11 +278,11 @@ async def test_extract_uses_pool_exit_and_releases_on_success(fakeYifile, monkey
         return await origRequest(jar, url, **kwargs)
 
     monkeypatch.setattr(yifile_extract, "_request", _requestNoProxy)
+    monkeypatch.setattr(yifile_extract, "recognizeCaptcha", lambda png: ("1234", True))
     pool = FakePool(["http://127.0.0.1:1"])
     monkeypatch.setattr(yifile_extract, "getProxyPool", lambda: pool)
 
-    result = await extract("https://www.yifile.com/f/abc123#pw", cookie="",
-                           captchaFn=lambda png: "1234")
+    result = await extract("https://www.yifile.com/f/abc123#pw", cookie="")
 
     assert result.dl3 == f"{base}/file"
     assert [(e.url, s) for e, s in pool.released] == [("http://127.0.0.1:1", True)]

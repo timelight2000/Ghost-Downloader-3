@@ -9,7 +9,6 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
-from typing import Callable
 from urllib.parse import unquote, urlencode, urlparse
 
 from loguru import logger
@@ -37,8 +36,7 @@ class ExtractError(Exception):
     invalid   分享链接无效/过期/文件不存在（重试无意义）
     cookie    cookie 失效，需浏览器更新后重试
     network   网络/超时错误（可重试）
-    aborted   用户放弃验证码
-    captcha   验证码连续失败（出口 IP 可能被标记）
+    captcha   验证码连续失败（出口 IP 可能被标记 / OCR 识别不出）
     other     其他（页面结构变化等）
     """
 
@@ -269,9 +267,8 @@ async def postDownload(jar: str, info: dict, verycode: str,
     return text
 
 
-async def extract(shareUrl: str, cookie: str,
-                  captchaFn: Callable[[bytes], str | None] | None) -> ExtractResult:
-    """主入口。captchaFn(png字节)->str|None（GUI 对话框/CLI 输入），None 表示放弃。
+async def extract(shareUrl: str, cookie: str) -> ExtractResult:
+    """主入口。验证码全程由本地 OCR 自动识别，不做人工输入。
     无需验证码的分享直接跳过该步。
 
     代理池开启时，提取全程（分享页/验证码/直链）走池出口：验证码从出口 IP 提交，
@@ -293,9 +290,9 @@ async def extract(shareUrl: str, cookie: str,
                 break
             tried.add(entry)
             try:
-                result = await _extractOnce(key, password, cookie, captchaFn, entry.url)
+                result = await _extractOnce(key, password, cookie, entry.url)
             except ExtractError as e:
-                # 出口不可用（网络/验证码）：标黑顺延；invalid/cookie/aborted 换出口无意义
+                # 出口不可用（网络/验证码）：标黑顺延；invalid/cookie 换出口无意义
                 if e.reason not in ("network", "captcha"):
                     pool.release(entry, None)
                     raise
@@ -313,13 +310,12 @@ async def extract(shareUrl: str, cookie: str,
             logger.info("YiFile 代理池无可用出口，直连提取")
         else:
             logger.info("YiFile 代理出口用尽（已试 {} 个），回退直连提取", len(tried))
-    return await _extractOnce(key, password, cookie, captchaFn, None)
+    return await _extractOnce(key, password, cookie, None)
 
 
 async def _extractOnce(key: str, password: str, cookie: str,
-                       captchaFn: Callable[[bytes], str | None] | None,
                        proxy: str | None) -> ExtractResult:
-    """单出口提取：分享页 →（验证码：OCR 自动识别优先、人工对话框兜底）→ 直链。
+    """单出口提取：分享页 →（验证码：本地 OCR 自动识别）→ 直链。
     每次出口独立 cookie jar（会话/CSRF 绑在出口 IP 上，不能跨出口复用）。"""
     jar = _makeJar(cookie)
     try:
@@ -340,20 +336,15 @@ async def _extractOnce(key: str, password: str, cookie: str,
             for attempt in range(1, attempts + 1):
                 png = await getCaptcha(jar, key, proxy)
                 code, confident = recognizeCaptcha(png)
-                if code:
-                    logger.info("YiFile 验证码 OCR 自动识别: {}{}", code, "" if confident else " (低置信)")
-                    # 模拟人工"看图再敲字"的节奏，总时长保持随机 2~5 秒（参考项目实测防限流手段）
-                    await asyncio.sleep(random.uniform(2.0, 5.0))
-                else:
-                    if captchaFn is None:
-                        if proxy is None:
-                            raise ExtractError("aborted", "该分享需要验证码，OCR 未识别出结果且当前环境不支持验证码输入")
-                        # 池模式 headless：本出口 OCR 无果，换出口再试
-                        raise ExtractError("captcha", "OCR 未识别出验证码结果（无图形界面）")
-                    logger.info("YiFile 验证码 OCR 未出结果，转人工输入")
-                    code = captchaFn(png)
-                    if code is None:
-                        raise ExtractError("aborted", "用户放弃输入验证码")
+                if not code:
+                    # OCR 无果：换一张新图再试（池出口 attempts=1，直接换出口）
+                    logger.warning("YiFile 验证码 OCR 未出结果 ({}/{})，换图重试", attempt, attempts)
+                    if attempt == attempts:
+                        raise ExtractError("captcha", "验证码自动识别失败（OCR 未识别出结果），请稍后重试")
+                    continue
+                logger.info("YiFile 验证码 OCR 自动识别: {}{}", code, "" if confident else " (低置信)")
+                # 模拟人工"看图再敲字"的节奏，总时长保持随机 2~5 秒（参考项目实测防限流手段）
+                await asyncio.sleep(random.uniform(2.0, 5.0))
                 text = await postDownload(jar, info, code.strip(), proxy)
                 if text.startswith("true|"):
                     base = text[5:]
