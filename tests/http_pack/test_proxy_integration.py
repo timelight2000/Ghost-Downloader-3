@@ -139,6 +139,32 @@ async def test_download_rejects_cooldown_page_and_rotates(config, startServer, t
     assert entries[origin.rsplit("/", 1)[0]].proven is True
 
 
+async def test_run_rejects_html_cooldown_page_larger_than_small_file(config, startServer, tmp_path, monkeypatch):
+    """冷却页比小文件还大时不得误判为文件已更新：html 内容类型仍要拒绝并换代理。"""
+    import features.http_pack.task as httpTaskModule
+    monkeypatch.setattr(httpTaskModule, "STREAM_READ_TIMEOUT", 2)
+
+    content = buildFileContent(300)
+    origin = await startServer(buildRangeHandler(content))  # 源服务器同时充当可用的正向代理
+
+    async def largeCooldownPage(request: web.Request) -> web.Response:
+        return web.Response(status=200, body=b"x" * 592, headers={"Content-Type": "text/html"})
+
+    cooldown = await startServer(largeCooldownPage)
+    pool = enablePool(tmp_path, [cooldown.rsplit("/", 1)[0], origin.rsplit("/", 1)[0]])
+    entries = {e.url: e for e in pool.entries}
+    entries[cooldown.rsplit("/", 1)[0]].reputation = 200  # 确保冷却代理先被抽中
+
+    task, step = buildStep(origin, tmp_path, fileSize=300)
+
+    await runStep(step)
+
+    assert (tmp_path / "test.bin").read_bytes() == content
+    assert task.fileSize == 300  # 探测大小未被页面大小覆写
+    assert entries[cooldown.rsplit("/", 1)[0]].blacklisted is False  # 收到响应：中立不标黑
+    assert entries[origin.rsplit("/", 1)[0]].proven is True
+
+
 async def test_download_trusts_server_size_drift_at_least_1mb(config, startServer, tmp_path):
     """确认大小与探测值不符但 ≥1MB：视为服务端文件已更新，采信新大小。"""
     content = buildFileContent(1114112)  # 1MB + 64KB

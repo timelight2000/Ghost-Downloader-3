@@ -624,8 +624,13 @@ class HttpTaskStep(TaskStep):
                                 length = bytes(response.headers.get("content-length") or b"")
                                 if length.isdigit():
                                     serverSize = int(length)
-                                    # 与探测大小不符的极小响应通常是冷却错误页：不信任，换代理重试
-                                    if 0 < serverSize < SMALL_DRIFT_MAX and self.fileSize > 0 and serverSize != self.fileSize:
+                                    # 冷却错误页比真实文件小得多：变小的响应不信任，换代理重试；
+                                    # 变大视为服务端文件已更新，信任新大小，
+                                    # 但 <1MB 的 html 响应可能是比小文件更大的错误页，仍不信任
+                                    contentType = bytes(response.headers.get("content-type") or b"").lower()
+                                    if (0 < serverSize < SMALL_DRIFT_MAX and self.fileSize > 0
+                                            and serverSize != self.fileSize
+                                            and (serverSize < self.fileSize or b"text/html" in contentType)):
                                         raise Exception(
                                             f"服务器返回了 {serverSize} 字节的响应，与探测的 {self.fileSize} 字节不符，疑似冷却错误页")
                                     self.fileSize = self.task.fileSize = serverSize
