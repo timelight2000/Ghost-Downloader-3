@@ -19,7 +19,7 @@ from .captcha_ocr import recognizeCaptcha
 
 YIFILE_ORIGIN = "https://www.yifile.com"
 YIFILE_SHARE_RE = re.compile(r"(?:https?://)?(?:www\.)?yifile\.com/f/([A-Za-z0-9_-]+)")
-# 直连时验证码提交最多试 3 次（人工可能输错）；池出口只试 1 次——
+# 直连时验证码最多试 3 次（OCR 换图重试）；池出口只试 1 次——
 # yifile 对标记 IP 的提交一律拒（NO|1，正确码也拒），重试只烧该出口配额，
 # 失败应换出口（参考项目实测结论）
 MAX_CAPTCHA_ATTEMPTS = 3
@@ -274,7 +274,8 @@ async def extract(shareUrl: str, cookie: str) -> ExtractResult:
     代理池开启时，提取全程（分享页/验证码/直链）走池出口：验证码从出口 IP 提交，
     本机 IP 不消耗配额（被标记的本机 IP 即使提交正确码也返回 NO|1）；出口失败
     标黑后顺延下一个，一直试到池空（每个出口最多试一次：已试出口进 exclude 集
-    不再被抽取）。池关闭或池空时回退直连。"""
+    不再被抽取）。池开启且出口全部失败时直接报错，不回退本机直连；池关闭时
+    走本机直连。"""
     parsed = parseShareUrl(shareUrl)
     if parsed is None:
         raise ExtractError("other", "不是 YiFile 分享链接")
@@ -306,10 +307,12 @@ async def extract(shareUrl: str, cookie: str) -> ExtractResult:
                 raise
             pool.release(entry, True)
             return result
+        # 池开启时不回退本机直连（本机 IP 同样被 YiFile 标记，直连只浪费尝试）；
+        # 标黑出口 30 分钟后自动恢复，稍后重试即可
         if lastError is None:
-            logger.info("YiFile 代理池无可用出口，直连提取")
-        else:
-            logger.info("YiFile 代理出口用尽（已试 {} 个），回退直连提取", len(tried))
+            raise ExtractError("other", "代理池无可用出口，请检查 proxy.txt")
+        raise ExtractError("other",
+                           f"代理池 {len(tried)} 个出口全部失败（{lastError.msg}），不回退本机直连，请稍后重试")
     return await _extractOnce(key, password, cookie, None)
 
 
@@ -330,7 +333,7 @@ async def _extractOnce(key: str, password: str, cookie: str,
 
         base = ""
         # 池出口只试 1 次验证码：被标记出口提交正确码也 NO|1，重试只烧该出口
-        # 配额（参考项目实测结论）；直连保留 3 次（人工可能输错）
+        # 配额（参考项目实测结论）；直连保留 3 次（OCR 换图重试）
         attempts = 1 if proxy is not None else MAX_CAPTCHA_ATTEMPTS
         if info["hasCaptcha"]:
             for attempt in range(1, attempts + 1):

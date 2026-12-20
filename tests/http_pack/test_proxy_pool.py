@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 import pytest
 
 from features.http_pack import proxy_pool
 from features.http_pack.proxy_pool import (
-    INITIAL_REPUTATION, STRIKE_LIMIT, ProxyPool, getProxyPool, maskProxyUrl, normalizeProxyLine,
+    BLACKLIST_EXPIRE_SECONDS,
+    INITIAL_REPUTATION,
+    STRIKE_LIMIT,
+    ProxyPool,
+    getProxyPool,
+    maskProxyUrl,
+    normalizeProxyLine,
 )
 
 
@@ -155,8 +162,44 @@ def test_release_accounting(tmp_path):
     entry.reputation, entry.proven = INITIAL_REPUTATION, False
     pool.release(entry, False)
     assert (entry.reputation, entry.blacklisted, entry.strikes) == (INITIAL_REPUTATION - 1, True, 0)
+    assert entry.blacklistedAt is not None  # 标黑记下时刻，供 30 分钟过期判断
     pool.release(entry, None)
     assert entry.reputation == INITIAL_REPUTATION - 1  # 中立释放不动信誉
+
+
+def test_release_success_does_not_record_blacklist_time(tmp_path):
+    pool = buildPool(tmp_path, "http://1.1.1.1:1")
+    entry = pool.try_acquire()
+    pool.release(entry, True)
+    assert entry.blacklisted is False and entry.blacklistedAt is None
+    pool.release(entry, None)
+    assert entry.blacklistedAt is None
+
+
+def test_expire_blacks_only_past_deadline(tmp_path):
+    pool = buildPool(tmp_path, "http://1.1.1.1:1", "http://2.2.2.2:1", "http://3.3.3.3:1")
+    fresh, expired, noMark = pool.entries
+    fresh.blacklisted = True
+    fresh.blacklistedAt = time.monotonic() - (BLACKLIST_EXPIRE_SECONDS - 1)
+    expired.blacklisted = True
+    expired.blacklistedAt = time.monotonic() - (BLACKLIST_EXPIRE_SECONDS + 1)
+
+    pool.expireBlacks()
+
+    assert fresh.blacklisted is True  # 未满 30 分钟仍标黑
+    assert (expired.blacklisted, expired.blacklistedAt) == (False, None)  # 到期自动恢复
+    assert noMark.blacklisted is False
+
+
+def test_expired_blacklist_is_pickable_again(tmp_path):
+    """惰性过期：抽取时解除到期标黑，出口按正常候选参与（高信誉确保选择确定）。"""
+    pool = buildPool(tmp_path, "http://1.1.1.1:1", "http://2.2.2.2:1")
+    expired, other = pool.entries
+    expired.reputation = 101
+    expired.blacklisted = True
+    expired.blacklistedAt = time.monotonic() - (BLACKLIST_EXPIRE_SECONDS + 1)
+    assert pool.try_acquire() is expired  # 未到期时同场景会抽中 other
+    pool.release(expired, None)
 
 
 def test_strikes(tmp_path):
@@ -171,9 +214,11 @@ def test_strikes(tmp_path):
 def test_reset_for_new_task(tmp_path):
     pool = buildPool(tmp_path, "http://1.1.1.1:1")
     entry = pool.entries[0]
-    entry.blacklisted, entry.proven, entry.strikes, entry.reputation = True, True, 1, 77
+    entry.blacklisted, entry.blacklistedAt, entry.proven, entry.strikes, entry.reputation = \
+        True, time.monotonic(), True, 1, 77
     pool.reset_for_new_task()
-    assert (entry.blacklisted, entry.proven, entry.strikes, entry.reputation) == (False, False, 0, 77)
+    assert (entry.blacklisted, entry.blacklistedAt, entry.proven, entry.strikes, entry.reputation) == \
+        (False, None, False, 0, 77)
 
 
 def test_reload_adds_removes_and_keeps_state(tmp_path):

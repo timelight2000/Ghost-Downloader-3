@@ -212,7 +212,7 @@ async def test_extract_fails_after_wrong_captcha(fakeYifile, monkeypatch):
     assert exc.value.reason == "captcha"
 
 
-# ── 提取走代理池：出口失败换出口，用尽回退直连 ──
+# ── 提取走代理池：出口失败换出口，用尽直接失败（不回退本机直连） ──
 
 class _FakeEntry:
     def __init__(self, url: str):
@@ -246,7 +246,8 @@ class FakePool:
         self.released.append((entry, success))
 
 
-async def test_extract_rotates_dead_pool_exits_then_falls_back_to_direct(fakeYifile, monkeypatch):
+async def test_extract_rotates_dead_pool_exits_then_fails_without_direct(fakeYifile, monkeypatch):
+    """池出口全部失败时不再回退本机直连：直接报错（本机 IP 同样被标记，直连无意义）。"""
     base = await fakeYifile(withCaptcha=True, validCode="ZEK5",
                             captchaPng=SAMPLE_PNG.read_bytes())
     monkeypatch.setattr(yifile_extract, "YIFILE_ORIGIN", base)
@@ -258,11 +259,24 @@ async def test_extract_rotates_dead_pool_exits_then_falls_back_to_direct(fakeYif
     pool = FakePool(["http://127.0.0.1:1", "http://127.0.0.1:2"])
     monkeypatch.setattr(yifile_extract, "getProxyPool", lambda: pool)
 
-    result = await extract("https://www.yifile.com/f/abc123#pw", cookie="")
+    with pytest.raises(ExtractError) as exc:
+        await extract("https://www.yifile.com/f/abc123#pw", cookie="")
 
-    assert result.dl3 == f"{base}/file"
+    assert exc.value.reason == "other"
+    assert "直连" in exc.value.msg
     assert [(e.url, s) for e, s in pool.released] == [
         ("http://127.0.0.1:1", False), ("http://127.0.0.1:2", False)]
+
+
+async def test_extract_pool_exhausted_empty_pool_fails(monkeypatch):
+    """池开启但没有任何出口：不直连，直接报错。"""
+    monkeypatch.setattr(yifile_extract, "getProxyPool", lambda: FakePool([]))
+
+    with pytest.raises(ExtractError) as exc:
+        await extract("https://www.yifile.com/f/abc123#pw", cookie="")
+
+    assert exc.value.reason == "other"
+    assert "无可用出口" in exc.value.msg
 
 
 async def test_extract_uses_pool_exit_and_releases_on_success(fakeYifile, monkeypatch):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import random
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -10,11 +11,13 @@ from wreq import Proxy
 
 from app.config.cfg import cfg
 
-# 监控参数：窗口时长、窗口最低流量、strike 阈值、池模式并发上限
+# 监控参数：窗口时长、窗口最低流量、strike 阈值、池模式并发上限、标黑有效期
 WINDOW_SECONDS = 60
 MIN_WINDOW_BYTES = 10 * 1024
 STRIKE_LIMIT = 2
 MAX_POOL_SUBWORKERS = 100
+# 标黑 30 分钟后自动恢复（站点侧 IP 标记多为临时性，过期出口值得再试）
+BLACKLIST_EXPIRE_SECONDS = 30 * 60
 
 INITIAL_REPUTATION = 100
 
@@ -89,6 +92,7 @@ class ProxyEntry:
     reputation: int = INITIAL_REPUTATION
     in_use: bool = False
     blacklisted: bool = False
+    blacklistedAt: float | None = None  # 标黑时刻（单调钟）；满 BLACKLIST_EXPIRE_SECONDS 自动恢复
     proven: bool = False
     strikes: int = 0
     removed: bool = False
@@ -97,7 +101,8 @@ class ProxyEntry:
 class ProxyPool:
     """应用级代理池：读取 proxy.txt（mtime 变化时热重载），按信誉抽取。
 
-    状态只在内存：信誉同一进程内跨任务累积，应用重启后清零。
+    状态只在内存：信誉同一进程内跨任务累积，应用重启后清零；
+    标黑满 BLACKLIST_EXPIRE_SECONDS（30 分钟）自动恢复。
     单事件循环环境，无锁。
     """
 
@@ -163,6 +168,7 @@ class ProxyPool:
         fallback=False：排除集内不再抽取（探测顺延语义，试过的不重试）。
         """
         self.reload_if_changed()
+        self.expireBlacks()
         free = [e for e in self.entries if not e.in_use and not e.removed and e not in exclude]
         if not free and fallback and exclude:
             free = [e for e in self.entries if not e.in_use and not e.removed]
@@ -198,6 +204,7 @@ class ProxyPool:
         elif success is False:
             entry.reputation -= 1
             entry.blacklisted = True
+            entry.blacklistedAt = time.monotonic()
             entry.strikes = 0
         if entry.removed:
             try:
@@ -216,6 +223,20 @@ class ProxyPool:
     def clearStrikes(self, entry: ProxyEntry) -> None:
         entry.strikes = 0
 
+    # ---------- 标黑过期 ----------
+
+    def expireBlacks(self) -> None:
+        """标黑满 BLACKLIST_EXPIRE_SECONDS 的出口自动恢复（站点侧标记多为临时性）。
+
+        只解除标黑与时间戳，信誉/proven 状态保持。抽取（_pick）前调用，惰性过期。
+        """
+        now = time.monotonic()
+        for e in self.entries:
+            if e.blacklisted and e.blacklistedAt is not None \
+                    and now - e.blacklistedAt >= BLACKLIST_EXPIRE_SECONDS:
+                e.blacklisted = False
+                e.blacklistedAt = None
+
     # ---------- 按任务重置 ----------
 
     def reset_for_new_task(self) -> None:
@@ -223,6 +244,7 @@ class ProxyPool:
         self.reload_if_changed()
         for e in self.entries:
             e.blacklisted = False
+            e.blacklistedAt = None
             e.proven = False
             e.strikes = 0
 
