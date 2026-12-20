@@ -119,6 +119,9 @@ class HttpTaskStep(TaskStep):
     canUseRangeRequests: bool = False
     httpByteOffset: int = 0
     lastModified: str = ""
+    # 链接被服务器永久拒绝时的换新钩子：所属 Task（如 YiFile 分享）换新直链后返回 True，
+    # 本步骤用新链接重试；None 表示不换（按原错误失败）
+    onLinkError: Callable[[int], Awaitable[bool]] | None = field(default=None, init=False, repr=False)
     filePath: str = ""
     isAccelerated: bool = False
     isFinishing: bool = field(default=False, init=False, repr=False)
@@ -775,6 +778,12 @@ class HttpTaskStep(TaskStep):
                             self._taskGroup = TaskGroup()
                             async with self._taskGroup:
                                 for subworker in list(self.subworkers):
+                                    # 换新链接重试时已完成分片不再重跑；
+                                    # 哨兵 end（未知大小/不支持 Range）无完成判据，不参与
+                                    if (self.fileSize > 0
+                                            and subworker.end not in (SpecialFileSize.NOT_SUPPORTED, SpecialFileSize.UNKNOWN)
+                                            and subworker.position > subworker.end):
+                                        continue
                                     self._taskGroup.create_task(self._runSubworker(subworker, writer))
                                 if isResuming:
                                     for newSw in self._splitSlowest(self._poolAdjustedCount(self.subworkerCount - len(self.subworkers) + 1)):
@@ -790,9 +799,14 @@ class HttpTaskStep(TaskStep):
                         self.setStatus(TaskStatus.PAUSED)
                         raise
                     except ExceptionGroup as eg:
+                        linkError = next((exc for exc in eg.exceptions
+                                          if isinstance(exc, PermanentDownloadError)), None)
+                        if linkError is not None:
+                            if self.onLinkError is not None and await self.onLinkError(linkError.status):
+                                self._effectiveUrl = self.url
+                                continue  # 任务方已换新直链（如令牌过期），用新链接继续下载
+                            raise TaskError("服务器返回了错误（{status}）", status=linkError.status) from eg
                         for exc in eg.exceptions:
-                            if isinstance(exc, PermanentDownloadError):
-                                raise TaskError("服务器返回了错误（{status}）", status=exc.status) from eg
                             if isinstance(exc, OSError) and exc.errno in FATAL_IO_ERRNO:
                                 raise TaskError("磁盘空间不足") from eg
                             if isinstance(exc, TaskError):

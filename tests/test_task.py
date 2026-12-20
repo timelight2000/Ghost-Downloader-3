@@ -87,7 +87,10 @@ async def test_run_leaves_only_finished_file(engine, downloadFolder):
     task = buildTask("a.mp4", steps=[FakeStep(stepIndex=0, isInPartFolder=True), FakeStep(stepIndex=1)])
 
     engine.taskService.add(task)
-    await waitUntil(lambda: task.status == TaskStatus.COMPLETED)
+    # 状态置 COMPLETED 与 part 目录清理在同一协程内先后执行、中间无让出点，
+    # 但测试循环在另一线程观察：须等清理完成再断言，否则负载下会抢先看到残留
+    await waitUntil(lambda: task.status == TaskStatus.COMPLETED
+                    and not (downloadFolder / "a.mp4.ghd").exists())
 
     assert namesIn(downloadFolder) == ["a.mp4"]
     assert (downloadFolder / "a.mp4").read_bytes() == b"downloaded"

@@ -335,8 +335,8 @@ def buildOptionCards(task: Task, parent: QWidget | None = None) -> list[OptionCa
     from app.view.components.option_cards import (
         ClientProfileCard, HeadersEditCard, OutputFolderCard, SubworkerCountCard,
     )
-    step = task.steps[0] if task.steps else None
-    if not isinstance(step, HttpTaskStep):
+    step = next((s for s in task.steps if isinstance(s, HttpTaskStep)), None)
+    if step is None:
         return []
     return [
         OutputFolderCard(parent, initial=task.outputFolder),

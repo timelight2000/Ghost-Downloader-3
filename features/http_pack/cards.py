@@ -130,7 +130,7 @@ class HttpTaskCard(TaskCard):
         super()._onToggleClicked()
 
     def _createProgressBar(self) -> QWidget:
-        step = self.task.steps[0] if self.task.steps else None
-        if isinstance(step, HttpTaskStep) and step.canUseRangeRequests and step.fileSize > 0 and step.subworkerCount > 1:
+        step = next((s for s in self.task.steps if isinstance(s, HttpTaskStep)), None)
+        if step is not None and step.canUseRangeRequests and step.fileSize > 0 and step.subworkerCount > 1:
             return SegmentedProgressBar(step, self)
         return super()._createProgressBar()

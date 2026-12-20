@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 from pathlib import Path
 from shutil import disk_usage
 from collections.abc import Callable
@@ -466,6 +467,30 @@ class TaskService:
             self._schedule(task)
         self._cancelWork(task, finished=onStopped)
 
+    def _onTaskOutputChanged(self, task: Task) -> None:
+        """Task Run 线程回调：任务改定了输出路径（如分享任务后台解析后定名）。
+
+        Placeholder 重同步须在主线程执行（TaskStore 非线程安全）；
+        调用者阻塞等待完成，保证下一步写盘前路径已就绪。"""
+        done = threading.Event()
+        self._coroutineRunner.post(self._resyncTaskOutput, task, done)
+        done.wait()
+
+    def _resyncTaskOutput(self, task: Task, done: threading.Event) -> None:
+        try:
+            if cfg.isCategoryEnabled.value and not task.category:
+                # 占位名无扩展名时 add() 匹配不到分类：定名后按扩展名重新匹配
+                # （仅输出目录为默认下载目录时路由分类目录，与 add() 一致）
+                categoryId = self._categoryService.matchByName(task.name)
+                if categoryId and task.outputFolder == Path(cfg.downloadFolder.value):
+                    task.category = categoryId
+                    task.outputFolder = Path(self._categoryService.folderOf(categoryId) or task.outputFolder)
+            self._store.updatePlaceholders(task)
+        except Exception as e:
+            logger.opt(exception=e).error("重同步任务占位失败 {}", task.taskId)
+        self.flush()
+        done.set()
+
     def setCategory(self, task: Task, categoryId: str) -> None:
         task.category = categoryId
         self._flushSoon()
@@ -591,6 +616,7 @@ class TaskService:
     def _dispatch(self, task: Task) -> None:
 
         task.setStatus(TaskStatus.RUNNING)
+        task.onOutputChanged = self._onTaskOutputChanged
         workId = self._coroutineRunner.submit(
             task.run(self._speedMeter.addSpeed, self._speedMeter.waitForSpeedLimit),
             done=lambda _: self._onRunDone(task),

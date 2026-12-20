@@ -21,8 +21,9 @@ from yifile_pack.extract import (
     parseSharePage,
     parseShareUrl,
 )
+from http_pack.task import HttpTaskStep
 from yifile_pack.pack import YifilePack
-from yifile_pack.task import YifileDecryptStep, YifileTask
+from yifile_pack.task import YifileDecryptStep, YifileLinkStep, YifileTask
 
 PASS = "test-pass-1"
 PLAIN = buildFileContent(300_000)
@@ -338,7 +339,31 @@ async def test_decrypt_step_fails_when_encrypted_file_missing(tmp_path):
         await task.decryptStep.run(lambda n: None, waitForSpeedLimit)
 
 
-# ── 完整任务流：解析分享链接 → 下载直链 → 解密 → 删除临时加密文件 ──
+# ── 添加任务：只校验分享格式，不等直链 ──
+
+async def test_parse_share_returns_immediately_without_resolving_link(features, downloadFolder, monkeypatch):
+    async def _noRequest(*_args, **_kwargs):
+        raise AssertionError("parse 不应请求分享页")
+    monkeypatch.setattr(yifile_extract, "_request", _noRequest)
+
+    task = await features.parse(
+        TaskOptions(url=f"https://www.yifile.com/f/abc123#{PASS}", outputFolder=downloadFolder))
+
+    assert isinstance(task, YifileTask)
+    assert task.name == "yifile_abc123"
+    assert task.fileSize == 0
+    assert [type(step) for step in task.steps] == [YifileLinkStep, HttpTaskStep]
+    assert task.downloadStep.url == ""
+    assert task.decryptStep is None
+
+    # 无密码分享同样接受
+    plain = await features.parse(
+        TaskOptions(url="https://www.yifile.com/f/abc123", outputFolder=downloadFolder))
+    assert plain.name == "yifile_abc123"
+    assert [type(step) for step in plain.steps] == [YifileLinkStep, HttpTaskStep]
+
+
+# ── 完整任务流：后台解析定名 → 下载直链 →（解密）──
 
 async def test_run_encrypted_share_downloads_decrypts_and_leaves_plain_file(
         features, engine, fakeYifile, monkeypatch, downloadFolder):
@@ -348,16 +373,20 @@ async def test_run_encrypted_share_downloads_decrypts_and_leaves_plain_file(
     task = await features.parse(
         TaskOptions(url=f"https://www.yifile.com/f/abc123#{PASS}", outputFolder=downloadFolder))
 
-    assert isinstance(task, YifileTask)
-    assert task.name == "sample.7z"
-    assert task.fileSize == len(PLAIN)
-    assert task.decryptStep is not None
-    assert task.decryptStep.password == PASS
+    # 添加任务只校验格式：占位名、大小未知，加密与否由后台解析判定
+    assert task.name == "yifile_abc123"
+    assert task.fileSize == 0
+    assert task.decryptStep is None
 
     engine.taskService.add(task)
     await waitUntil(lambda: task.status in {TaskStatus.COMPLETED, TaskStatus.FAILED}, timeout=30)
 
+    # 后台解析定名：真名、真大小、解密步骤就位，占位文件随之改名
     assert task.status == TaskStatus.COMPLETED
+    assert task.name == "sample.7z"
+    assert task.fileSize == len(PLAIN)
+    assert task.decryptStep is not None
+    assert task.decryptStep.password == PASS
     assert (downloadFolder / "sample.7z").read_bytes() == PLAIN
     assert not (downloadFolder / "sample.7z.ghd").exists()
     assert [path.name for path in downloadFolder.iterdir()] == ["sample.7z"]
@@ -371,11 +400,120 @@ async def test_run_unencrypted_share_downloads_without_decrypt_step(
     task = await features.parse(
         TaskOptions(url="https://www.yifile.com/f/plain1", outputFolder=downloadFolder))
 
-    assert isinstance(task, YifileTask)
+    assert task.name == "yifile_plain1"
+    assert task.fileSize == 0
     assert task.decryptStep is None
 
     engine.taskService.add(task)
     await waitUntil(lambda: task.status in {TaskStatus.COMPLETED, TaskStatus.FAILED}, timeout=30)
 
     assert task.status == TaskStatus.COMPLETED
+    assert task.name == "sample.7z"
+    assert task.decryptStep is None
     assert (downloadFolder / "sample.7z").read_bytes() == PLAIN
+
+
+# ── 直链令牌过期：后台自动换新直链并续传 ──
+
+def buildExpiringYifileApp(content: bytes, rotateAfter: int) -> tuple[web.Application, dict]:
+    """分享页直链带令牌；累计送出字节达到 rotateAfter 后令牌轮换，旧链一律 403。"""
+    state = {"rotations": 0, "served": 0, "extracts": 0, "rejected": 0}
+
+    def currentToken() -> str:
+        return f"t{state['rotations'] + 1}"
+
+    async def share(request: web.Request) -> web.Response:
+        state["extracts"] += 1
+        html = f"""<html><body>
+        <div id="fileBox" data-key="abc123" data-csrf="csrf-1"></div>
+        <span id="FileName">sample.7z</span>
+        <span id="FileSize">1 M</span>
+        <a href="/down-v2.html?dc=1&t={currentToken()}">下载</a>
+        </body></html>"""
+        return web.Response(text=html, content_type="text/html")
+
+    async def dl3(request: web.Request) -> web.Response:
+        if request.query.get("t") != currentToken():
+            state["rejected"] += 1
+            return web.Response(status=403, text="token expired")
+        start = 0
+        rangeHeader = request.headers.get("Range", "")
+        if rangeHeader.startswith("bytes="):
+            start = int(rangeHeader[6:].split("-", 1)[0])
+        end = min(start + 40_000, len(content))  # 每次响应只送一段，迫使客户端续传
+        state["served"] += end - start
+        if state["served"] >= rotateAfter and state["rotations"] == 0:
+            state["rotations"] += 1
+        return web.Response(
+            status=206, body=content[start:end],
+            headers={
+                "Content-Range": f"bytes {start}-{end - 1}/{len(content)}",
+                "Content-Length": str(end - start),
+                "Accept-Ranges": "bytes",
+                "Content-Disposition": 'attachment; filename="sample.7z"',
+            })
+
+    app = web.Application()
+    app.router.add_get("/f/{key:.*}", share)
+    app.router.add_get("/down-v2.html", dl3)
+    app.router.add_get("/file", dl3)
+    return app, state
+
+
+async def test_run_refreshes_expired_direct_link_and_resumes(features, engine, monkeypatch, downloadFolder):
+    content = buildFileContent(300_000)
+    app, state = buildExpiringYifileApp(content, rotateAfter=100_000)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    base = f"http://127.0.0.1:{runner.addresses[0][1]}"
+    try:
+        monkeypatch.setattr(yifile_extract, "YIFILE_ORIGIN", base)
+
+        task = await features.parse(
+            TaskOptions(url="https://www.yifile.com/f/abc123", outputFolder=downloadFolder,
+                        subworkerCount=1))
+        engine.taskService.add(task)
+        await waitUntil(lambda: task.status in {TaskStatus.COMPLETED, TaskStatus.FAILED}, timeout=60)
+
+        assert task.status == TaskStatus.COMPLETED
+        assert task.name == "sample.7z"
+        assert (downloadFolder / "sample.7z").read_bytes() == content
+        # 直链过期一次：后台自动重新解析换新链并续传，无需人工干预
+        assert state["rotations"] == 1
+        assert state["rejected"] >= 1
+        assert state["extracts"] == 2
+        assert task.downloadStep.url == f"{base}/down-v2.html?dc=1&t=t2"
+    finally:
+        await runner.cleanup()
+
+
+# ── 更换链接：未解析的分享链接重置后由链接步骤后台重新解析 ──
+
+async def test_relink_unresolved_share_resets_link_step(features, downloadFolder):
+    old = await features.parse(
+        TaskOptions(url=f"https://www.yifile.com/f/key1#{PASS}", outputFolder=downloadFolder))
+    new = await features.parse(
+        TaskOptions(url="https://www.yifile.com/f/key2#new-pass", outputFolder=downloadFolder))
+
+    old.relink(new)
+
+    assert old.url == "https://www.yifile.com/f/key2#new-pass"
+    assert old.name == "yifile_key2"
+    assert old.fileSize == 0
+    assert old.downloadStep.url == ""
+    assert old.downloadStep.receivedBytes == 0
+    assert old.linkStep.status == TaskStatus.WAITING
+    assert [type(step) for step in old.steps] == [YifileLinkStep, HttpTaskStep]
+
+
+async def test_relink_unresolved_share_rejected_when_progress_made(features, downloadFolder):
+    old = await features.parse(
+        TaskOptions(url=f"https://www.yifile.com/f/key1#{PASS}", outputFolder=downloadFolder))
+    old.downloadStep.receivedBytes = 42
+    new = await features.parse(
+        TaskOptions(url="https://www.yifile.com/f/key2#new-pass", outputFolder=downloadFolder))
+
+    with pytest.raises(TaskError):
+        old.relink(new)

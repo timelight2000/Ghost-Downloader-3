@@ -224,6 +224,19 @@ class TaskCard(CardWidget):
         bar.setCustomBackgroundColor(QColor(0, 0, 0, 0), QColor(0, 0, 0, 0))
         return bar
 
+    def _upgradeProgressBar(self) -> None:
+        """卡片创建时文件大小未知（如分享任务等待后台解析直链）用不确定进度条；
+        定名后按常规规则重建为常规/分段进度条。"""
+        if not isinstance(self.progressBar, IndeterminateProgressBar):
+            return
+        bar = self._createProgressBar()
+        if isinstance(bar, IndeterminateProgressBar):
+            bar.deleteLater()
+            return
+        self.progressBar.deleteLater()
+        self.progressBar = bar
+        bar.setGeometry(4, self.height() - 4, self.width() - 8, 4)
+
     def _initWidget(self) -> None:
         for widget in (self, self.nameLabel, self.statusLabel, *(getattr(self, f"{f.name}Label") for f in self.infoFields)):
             widget.setMouseTracking(True)
@@ -269,6 +282,7 @@ class TaskCard(CardWidget):
         self._categoryService.categoriesChanged.connect(self._refreshCategoryIcon, owner=self)
 
     def refresh(self, force: bool = False) -> None:
+        self._upgradeProgressBar()
         checksumProgress = self._taskService.checksumProgress(self._task)
         if (not force and self._lastStatus == self._task.status
                 and self._task.status != TaskStatus.RUNNING and not self._task.isSeeding
@@ -298,6 +312,10 @@ class TaskCard(CardWidget):
             text = nameFormatter(task, speed, receivedBytes)
             if text is not None:
                 self.nameLabel.setText(text)
+        elif self.nameLabel.text() != task.name:
+            # 运行中改名（如分享任务后台解析定名）：保持列表显示与图标同步
+            self.nameLabel.setText(task.name)
+            self._refreshIcon()
 
         self._refreshForStatus(task)
         self._refreshButtons()

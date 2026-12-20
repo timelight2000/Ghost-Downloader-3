@@ -1,37 +1,22 @@
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from loguru import logger
 
 from app.i18n import N
 from app.models.pack import FeaturePack, TaskParser
-from app.models.task import Task, TaskError, TaskOptions, toSafeFilename
-from http_pack.pack import buildEditCards, buildOptionCards, buildStep, probe
+from app.models.task import Task, TaskOptions, toSafeFilename
+from http_pack.pack import buildEditCards, buildOptionCards, buildStep
 from http_pack.task import HttpTaskStep
 from .config import yifileConfig
-from .extract import ExtractError, ExtractResult, extract, parseShareUrl
-from .task import YifileDecryptStep, YifileTask
+from .extract import ExtractResult, parseShareUrl
+from .task import YifileDecryptStep, YifileLinkStep, YifileTask
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QWidget
     from app.view.cards.task_cards import TaskCard
     from app.view.components.option_cards import OptionCard
-
-EXTRACT_ERROR_MESSAGES = {
-    "invalid": N("TaskErrors", "分享链接无效或已失效"),
-    "cookie": N("TaskErrors", "YiFile Cookie 未配置或已失效：请在浏览器打开分享页，从请求头复制 Cookie 粘贴到设置"),
-    "network": N("TaskErrors", "分享页获取失败：{detail}"),
-    "aborted": N("TaskErrors", "{detail}"),
-    "captcha": N("TaskErrors", "{detail}"),
-    "other": N("TaskErrors", "{detail}"),
-}
-
-
-def toExtractTaskError(error: ExtractError) -> TaskError:
-    message = EXTRACT_ERROR_MESSAGES.get(error.reason, N("TaskErrors", "{detail}"))
-    return TaskError(message, detail=error.msg)
 
 
 class YifileParser(TaskParser):
@@ -42,17 +27,24 @@ class YifileParser(TaskParser):
         return yifileConfig.isEnabled.value and parseShareUrl(options.url) is not None
 
     async def parse(self, options: TaskOptions) -> Task:
-        from .captcha_dialog import askCaptcha
-
         if options.isProbed:
             return self._buildTask(options, options.file)
-        try:
-            result = await extract(options.url, yifileConfig.cookie.value, askCaptcha)
-        except ExtractError as e:
-            raise toExtractTaskError(e) from e
-        # 身份预设（raw + 朴素 UA）已由 toPresetOptions 按 *yifile.com 注入，直链同域直接沿用
-        file = await probe(replace(options, url=result.dl3))
-        return self._buildTask(options, file, result)
+        # 分享链接只做格式校验（parseShareUrl 已在 match 通过），立即建任务返回；
+        # 直链（分享页/验证码/探测）由链接步骤在任务运行时后台解析，添加任务不等待
+        key, _password = parseShareUrl(options.url)
+        return self._buildUnresolvedTask(options, key)
+
+    def _buildUnresolvedTask(self, options: TaskOptions, key: str) -> YifileTask:
+        task = YifileTask(
+            name=f"yifile_{key}",
+            url=options.url,
+            fileSize=0,
+            outputFolder=options.outputFolder,
+        )
+        task.addStep(YifileLinkStep(stepIndex=1))
+        # 下载步暂不持有直链：链接步骤解析后回填 url/文件名/大小/Range 能力
+        task.addStep(buildStep(HttpTaskStep, 2, "", options, None))
+        return task
 
     def _buildTask(self, options: TaskOptions, file, result: ExtractResult | None) -> YifileTask:
         key, password = parseShareUrl(options.url)

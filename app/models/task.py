@@ -254,6 +254,8 @@ class Task:
     shouldSeed: bool = False
     checksums: dict[str, str] = field(default_factory=dict)
     isSeeding: bool = field(default=False, init=False, repr=False)
+    # 输出路径可能已变化（如分享任务后台解析后定名），Task Service 派发 Task Run 时注入重同步回调
+    onOutputChanged: Callable[[Task], None] | None = field(default=None, init=False, repr=False)
 
     @property
     def outputPath(self) -> str:
@@ -487,7 +489,11 @@ class Task:
     ) -> None:
         currentStep = None
         try:
-            for step in self.pendingSteps():
+            while True:
+                # 每轮重新取待处理步骤：运行中步骤列表可能变化（如分享任务解析后追加解密步骤）
+                step = next(self.pendingSteps(), None)
+                if step is None:
+                    break
                 currentStep = step
                 if step.outputPath:
                     parent = Path(step.outputPath).parent
