@@ -16,7 +16,6 @@ import shutil
 import socket
 import sqlite3
 import subprocess
-import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -42,11 +41,15 @@ PROBE_WORKERS = 16
 # 扇出 xray 探活间隔：进程运行中死亡时 5 分钟内自愈重建池，避免下载对死端口 0 字节卡死
 HEAL_CHECK_INTERVAL_SECONDS = 300
 
-# v2rayN ConfigType：1 vmess / 3 shadowsocks / 4 socks5 / 5 vless / 6 trojan / 7 hysteria2
-PROTOCOLS = (1, 3, 4, 5, 6, 7)
-# xray 内置协议随 core 版本变化（如 26.x 移除 hysteria2）：启动失败时从日志定位不兼容节点，
-# 按协议或按节点排除后重建，排除记录持久化，保证跨次刷新节点集稳定可复用
-PROTOCOL_CT = {"vmess": 1, "shadowsocks": 3, "socks": 4, "vless": 5, "trojan": 6, "hysteria2": 7}
+# v2rayN EConfigType（7.25.6 官方定义）：1 VMess / 3 Shadowsocks / 4 SOCKS / 5 VLESS / 6 Trojan /
+# 7 Hysteria2 / 8 TUIC / 9 WireGuard / 10 HTTP / 11 Anytls / 12 Naive / 13 Outbound / 14 MASQUE /
+# 101 PolicyGroup / 102 ProxyChain。节点是否导入由 v2rayN 实测（Delay>0）决定，
+# 能否进扇出由 buildOutbound 可表达性决定（能力驱动），不设硬编码协议排除表
+# xray 内置协议随 core 版本变化（26.x 把 hysteria2 更名 hysteria、新增 wireguard）：
+# 启动失败时从日志定位不兼容节点，按协议或按节点排除后重建，排除记录持久化，
+# 保证跨次刷新节点集稳定可复用
+PROTOCOL_CT = {"vmess": 1, "shadowsocks": 3, "socks": 4, "vless": 5, "trojan": 6,
+               "hysteria2": 7, "hysteria": 7}
 MAX_REBUILD_TRIES = 32
 
 # ProfileItem 需要的列及缺省值；新库缺列时按 NULL 处理而非整体失败
@@ -65,6 +68,7 @@ class V2raynNode:
     ct: int
     addr: str
     port: int
+    delay: float = 0
     username: str = ""
     password: str = ""
     network: str = "raw"
@@ -86,12 +90,17 @@ class V2raynNode:
 
     @property
     def isSupported(self) -> bool:
-        if self.ct not in PROTOCOLS:
+        """能否进扇出：v2rayN 实测通过（delay>0，严格模式）+ buildOutbound 可表达
+        + VLESS 必须带加密（xray 26+ 拒绝无加密 VLESS，单个此类节点即整份配置启动失败）。
+
+        协议支持与否由 buildOutbound 可表达性决定（能力驱动）：core 更名/新增协议
+        （如 hysteria2→hysteria、wireguard）只改 buildOutbound，不另维护排除表。
+        """
+        if self.delay <= 0:
             return False
         if self.ct == 5 and not self.vlessEncrypted:
-            # xray 26+ 拒绝无加密 VLESS，且单个此类节点即可让整份扇出配置启动失败
             return False
-        return True
+        return buildOutbound(self) is not None
 
     @property
     def vlessEncrypted(self) -> bool:
@@ -128,30 +137,40 @@ class RefreshResult:
 
 # ============================================================ 节点读取
 
-def loadV2raynNodes(dbFile: Path) -> list[V2raynNode]:
-    """读 v2rayN 节点库，返回全部节点（不做测速过滤，可用性由探测把关）。
+def loadV2raynNodes(dbFile: Path, workDir: Path) -> list[V2raynNode]:
+    """读 v2rayN 节点库，返回全部节点及其实测状态（delay 语义：>0 实测通过 / 0 未测 / <0 测失败）。
 
-    v2rayN 运行时会持有库文件锁，先复制到临时文件再只读打开。
+    v2rayN 运行时会持有库文件锁，先复制到数据目录的只读快照再打开
+    （不写 %TEMP%：整 app 零 AppData/临时目录写入）。
+    实测延迟 Delay 在 ProfileExItem 表，按 IndexId 左连接取。
     """
-    tmpDir = Path(tempfile.gettempdir()) / "opencode"
-    tmpDir.mkdir(exist_ok=True)
-    tmpFile = tmpDir / f"ndb_ro_{int(time.time() * 1000)}.db"
-    shutil.copy2(dbFile, tmpFile)
+    workDir.mkdir(parents=True, exist_ok=True)
+    snapshot = workDir / f"ndb_ro_{int(time.time() * 1000)}.db"
+    shutil.copy2(dbFile, snapshot)
     for ext in ("-wal", "-shm"):
         if dbFile.parent.joinpath(dbFile.name + ext).is_file():
-            shutil.copy2(dbFile.parent / (dbFile.name + ext), tmpFile.parent / (tmpFile.name + ext))
-    connection = sqlite3.connect(f"file:{tmpFile}?mode=ro", uri=True)
+            shutil.copy2(dbFile.parent / (dbFile.name + ext), workDir / (snapshot.name + ext))
+    connection = sqlite3.connect(f"file:{snapshot}?mode=ro", uri=True)
     try:
         available = {row[1] for row in connection.execute("PRAGMA table_info(ProfileItem)")}
         select = ["p.IndexId"]
         for column, _ in PROFILE_FIELDS:
             select.append(f"p.{column}" if column in available else "NULL")
+        hasEx = "ProfileExItem" in {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        if hasEx:
+            delayExpr, join = "COALESCE(e.Delay, 0)", \
+                "LEFT JOIN ProfileExItem e ON e.IndexId = p.IndexId"
+        else:
+            delayExpr, join = "0", ""
         rows = connection.execute(
-            f"SELECT {', '.join(select)} FROM ProfileItem p ORDER BY p.IndexId").fetchall()
+            f"SELECT {', '.join(select)}, {delayExpr} FROM ProfileItem p {join} "
+            f"ORDER BY p.IndexId").fetchall()
     finally:
         connection.close()
-        with suppress(OSError):
-            tmpFile.unlink()
+        for suffix in ("", "-wal", "-shm"):
+            with suppress(OSError):
+                (workDir / (snapshot.name + suffix)).unlink()
 
     nodes = []
     for row in rows:
@@ -159,7 +178,7 @@ def loadV2raynNodes(dbFile: Path) -> list[V2raynNode]:
         data = dict(zip(("ct", "addr", "port", "username", "password", "network", "security",
                          "streamSecurity", "sni", "alpn", "flow", "fingerprint", "publicKey",
                          "shortId", "spiderX", "mldsa65Verify", "requestHost", "path",
-                         "allowInsecure", "protoExtra", "remarks"), values))
+                         "allowInsecure", "protoExtra", "remarks", "delay"), values))
         try:
             data["ct"] = int(data["ct"] or 0)
         except (TypeError, ValueError):
@@ -168,6 +187,10 @@ def loadV2raynNodes(dbFile: Path) -> list[V2raynNode]:
             data["port"] = int(data["port"] or 0)
         except (TypeError, ValueError):
             data["port"] = 0
+        try:
+            data["delay"] = float(data["delay"] or 0)
+        except (TypeError, ValueError):
+            data["delay"] = 0.0
         try:
             extra = json.loads(data["protoExtra"] or "{}")
         except (ValueError, TypeError):
@@ -315,15 +338,23 @@ def buildOutbound(node: V2raynNode) -> dict | None:
         return {"tag": "out", "protocol": "shadowsocks",
                 "settings": {"servers": [{"address": addr, "port": port,
                                           "method": method, "password": node.password}]}}
-    if ct == 7:  # hysteria2
-        srv = {"address": addr, "port": port, "password": node.password}
-        if node.sni:
-            srv["sni"] = node.sni
-        salamander = node.protoExtra.get("SalamanderPass") or ""
-        srv["obfs"] = "salamander" if salamander else "none"
-        if salamander:
-            srv["obfsPassword"] = salamander
-        return {"tag": "out", "protocol": "hysteria2", "settings": {"servers": [srv]}}
+    if ct == 7:  # hysteria2：26.x core 把协议更名为 "hysteria"（旧名被拒 unknown config id），
+        # 且 settings 与 hysteriaSettings 都要求 version=2（xray 26.11.9 实测 convert pb 校验通过）
+        stream = streamSettings(node)
+        # hysteria 自带 QUIC+TLS：无 ws/xhttp/httpupgrade 等传输分支，network 字段同样无效
+        stream.pop("network", None)
+        for key in ("wsSettings", "xhttpSettings", "httpupgradeSettings"):
+            stream.pop(key, None)
+        hy = {"version": 2, "auth": node.password}
+        masqUrl = (node.protoExtra or {}).get("MasqUrl") or ""
+        if masqUrl:
+            hy["masquerade"] = {"type": "url", "url": masqUrl}
+        stream["hysteriaSettings"] = hy
+        if "security" not in stream:
+            stream["security"] = "tls"
+        return {"tag": "out", "protocol": "hysteria",
+                "settings": {"version": 2, "address": addr, "port": port},
+                "streamSettings": stream}
     if ct == 4:  # socks5
         server = {"address": addr, "port": port}
         if node.username:
@@ -621,6 +652,81 @@ def parseFatalNode(logFile: Path) -> tuple[int | None, int | None]:
     return None, None
 
 
+def _listeningPids() -> dict[int, set[int]]:
+    """netstat -ano 解析：本地端口 -> 正在 LISTENING 的 pid 集合（仅 Windows）。"""
+    try:
+        r = subprocess.run(["netstat", "-ano"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    result: dict[int, set[int]] = {}
+    for line in (r.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[3] != "LISTENING":
+            continue
+        local = parts[1]
+        if ":" not in local:
+            continue
+        try:
+            port = int(local.rsplit(":", 1)[1])
+            pid = int(parts[4])
+        except ValueError:
+            continue
+        result.setdefault(port, set()).add(pid)
+    return result
+
+
+def _xrayCmdLines() -> dict[int, str]:
+    """全部 xray.exe 进程：pid -> 命令行（读不到时为空串，调用方按"非我方"处理）。"""
+    command = ["powershell", "-NoProfile", "-Command",
+               "Get-CimInstance Win32_Process -Filter \"Name='xray.exe'\" | "
+               "ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }"]
+    try:
+        r = subprocess.run(command, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    result: dict[int, str] = {}
+    for line in (r.stdout or "").splitlines():
+        pidStr, _, cmd = line.partition("|")
+        with suppress(ValueError):
+            result[int(pidStr)] = cmd
+    return result
+
+
+def sweepOrphanFanout(portBase: int, window: int = 1024,
+                      listening: dict[int, set[int]] | None = None,
+                      xrayCmdLines: dict[int, str] | None = None,
+                      kill=None) -> int:
+    """重建扇出前清扫孤儿扇出 xray：app 被强杀/数据目录迁移后，旧扇出 pid 不在
+    manifest 里，会一直占着端口区间，直到 allocatePorts 耗尽端口。
+
+    只杀命令行同时含扇出配置路径指纹（proxy_pool_xray + xray_pool.json）的 xray：
+    绝不按进程名批量杀，命令行读不到（提升权限的用户进程）或不含指纹的
+    （v2rayN 自带 xray、用户脚本）一律不碰。返回实际杀掉的进程数。
+    参数可注入（测试用）；非 Windows 无 netstat 语义，直接返回 0。
+    """
+    if os.name != "nt":
+        return 0
+    if listening is None:
+        listening = _listeningPids()
+    if xrayCmdLines is None:
+        xrayCmdLines = _xrayCmdLines()
+    if kill is None:
+        kill = stopXray
+    if not xrayCmdLines:
+        return 0
+    pids: set[int] = set()
+    for port in range(portBase, min(portBase + window, 65536)):
+        pids.update(listening.get(port, ()))
+    killed = 0
+    for pid in pids:
+        cmd = xrayCmdLines.get(pid, "")
+        if "proxy_pool_xray" in cmd and "xray_pool.json" in cmd:
+            logger.warning("清扫孤儿扇出 xray (pid={})", pid)
+            kill(pid)
+            killed += 1
+    return killed
+
+
 def ensureXray(nodes: list[V2raynNode], xrayExe: Path, xrayDir: Path, portBase: int,
                start=None, portWait: float = 20.0) -> tuple[list[XrayMember], bool] | None:
     """确保扇出 xray 在跑且与节点集匹配；返回 (成员列表, 是否复用)。启动失败返回 None。
@@ -651,6 +757,9 @@ def ensureXray(nodes: list[V2raynNode], xrayExe: Path, xrayDir: Path, portBase: 
             time.sleep(0.5)
         with suppress(OSError):
             manifestFile.unlink()
+    # 强杀/数据目录迁移遗留的旧扇出不在 manifest 里，仍占着端口区间：
+    # 按命令行指纹清扫（复用判定在此之前，正在复用的活扇出不会被误杀）
+    sweepOrphanFanout(portBase)
     realStart = start is None
     for _ in range(MAX_REBUILD_TRIES):
         ports = allocatePorts(portBase, len(remaining))
@@ -755,12 +864,24 @@ def savePoolFile(poolFile: Path, localLines: list[str], publicLines: list[str]) 
 
 # ============================================================ 刷新
 
+def _describeUnbuildable(items: list[V2raynNode]) -> str:
+    """无法进扇出的节点按 CT 计数摘要（如 "CT=8×2"），用于跳过告警。"""
+    byCt: dict[int, int] = {}
+    for n in items:
+        byCt[n.ct] = byCt.get(n.ct, 0) + 1
+    return ", ".join(f"CT={ct}×{count}" for ct, count in sorted(byCt.items()))
+
+
 def refreshPool(v2raynDir: Path, publicSourceFile: Path, poolFile: Path, xrayDir: Path,
                 portBase: int, probeTarget: str = PROBE_TARGET,
                 localTimeout: float = 8.0, publicTimeout: float = 6.0,
-                portWait: float = 15.0) -> RefreshResult:
-    """刷新代理池：v2rayN 节点扇出本地端口 + 公网源探测，合并后覆盖池文件。
+                portWait: float = 15.0,
+                preProbe: bool = False, reverifyPublic: bool = False) -> RefreshResult:
+    """刷新代理池：v2rayN 节点扇出本地端口 + 公网源并入，合并后覆盖池文件。
 
+    节点导入判据是 v2rayN 实测（Delay>0，严格模式：库中无实测节点则一个不导入）；
+    preProbe 开启时对节点服务器端口再做真连接预探测（默认关，信任 v2rayN 实测）；
+    reverifyPublic 开启时对公网源逐一 ipify 再验证（默认关，源文件原样并入）。
     两个来源都探不到可用代理时保留旧池文件，防止误清空。
     """
     startedAt = time.monotonic()
@@ -779,23 +900,35 @@ def refreshPool(v2raynDir: Path, publicSourceFile: Path, poolFile: Path, xrayDir
         warnings.append("xray.exe 缺失，跳过本地扇出")
     else:
         try:
-            allNodes = loadV2raynNodes(dbFile)
+            allNodes = loadV2raynNodes(dbFile, xrayDir)
         except (OSError, sqlite3.Error) as e:
             allNodes = []
             warnings.append(f"读取 v2rayN 库失败: {e}")
         nodes = [n for n in allNodes if n.isSupported]
+        untested = sum(1 for n in allNodes if n.delay <= 0)
+        unbuildable = [n for n in allNodes if n.delay > 0 and not n.isSupported]
         if not nodes:
-            warnings.append("v2rayN 库中没有可用节点")
+            if allNodes:
+                reasons = []
+                if untested:
+                    reasons.append(f"{untested} 个未实测或测速失败")
+                if unbuildable:
+                    reasons.append("扇出无法表达 " + _describeUnbuildable(unbuildable))
+                warnings.append(f"v2rayN 库中没有可导入节点（{'、'.join(reasons)}），跳过本地扇出")
+            else:
+                warnings.append("v2rayN 库中没有节点，跳过本地扇出")
         else:
-            # 先对服务器端口做真连接预探测：订阅库常积压大量失效节点（实测 3839 个支持节点中
-            # 3814 个不可达），全量建扇出端口会让每次刷新的可用性探测把几十分钟浪费在死端口上
-            reachable = probeNodesReachable(nodes, xrayDir)
+            if unbuildable:
+                warnings.append("扇出无法表达 " + _describeUnbuildable(unbuildable) + "，相关节点已跳过")
+            # 预探测（可选）：订阅库常积压大量失效节点（实测 3839 个支持节点中 3814 个
+            # 不可达），开启时只为真可达节点建扇出端口；关闭时直接信任 v2rayN 实测延迟
+            reachable = probeNodesReachable(nodes, xrayDir) if preProbe else nodes
             ensured = None
             if not reachable:
                 warnings.append("节点连通预探测：无服务器可达，跳过本地扇出")
             else:
                 localTotal = len(reachable)
-                if len(reachable) < len(nodes):
+                if preProbe and len(reachable) < len(nodes):
                     logger.info("节点连通预探测: {}/{} 个服务器可达", len(reachable), len(nodes))
                 ensured = ensureXray(reachable, xrayExe, xrayDir, portBase, portWait=portWait)
             if ensured is None:
@@ -832,9 +965,13 @@ def refreshPool(v2raynDir: Path, publicSourceFile: Path, poolFile: Path, xrayDir
                 urls.append(url)
         publicTotal = len(urls)
         if urls:
-            probed = probeAll(urls, publicTimeout, probeTarget)
-            publicLines = [u for u, alive, _ in probed if alive]
-            logger.info("公网源: {} 个, {} 个可用", publicTotal, len(publicLines))
+            if reverifyPublic:
+                probed = probeAll(urls, publicTimeout, probeTarget)
+                publicLines = [u for u, alive, _ in probed if alive]
+                logger.info("公网源: {} 个, {} 个可用", publicTotal, len(publicLines))
+            else:
+                publicLines = list(urls)
+                logger.info("公网源: {} 个（未开再验证，原样并入池）", publicTotal)
 
     if localLines or publicLines:
         savePoolFile(poolFile, localLines, publicLines)
@@ -880,18 +1017,20 @@ class ProxyPoolUpdater(QObject):
             if self.isRunning or self._isStopping:
                 return False
             options = (Path(cfg.v2rayNDir.value), Path(cfg.publicProxySource.value),
-                       Path(cfg.proxyPoolPath.value), int(cfg.v2rayNPortBase.value))
+                       Path(cfg.proxyPoolPath.value), int(cfg.v2rayNPortBase.value),
+                       bool(cfg.v2rayNodePreProbe.value), bool(cfg.publicProxyReverify.value))
             self._thread = threading.Thread(target=self.run, args=(options,),
                                             name="proxyPoolRefresh", daemon=True)
             self._thread.start()
             return True
 
-    def run(self, options: tuple[Path, Path, Path, int]) -> None:
-        v2raynDir, publicSourceFile, poolFile, portBase = options
+    def run(self, options: tuple[Path, Path, Path, int, bool, bool]) -> None:
+        v2raynDir, publicSourceFile, poolFile, portBase, preProbe, reverifyPublic = options
         self.started.emit()
         try:
             result = refreshPool(v2raynDir, publicSourceFile, poolFile,
-                                 self._xrayDir, portBase)
+                                 self._xrayDir, portBase,
+                                 preProbe=preProbe, reverifyPublic=reverifyPublic)
         except Exception:
             logger.opt(exception=True).error("代理池刷新失败")
             self.finished.emit(False, "刷新时发生异常")

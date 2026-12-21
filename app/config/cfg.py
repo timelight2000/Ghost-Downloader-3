@@ -290,6 +290,8 @@ class Config(QConfig):
         "GeneralDownload", "PublicProxySource", str(MYPROXY_DIR / "proxy-pool" / "proxy.txt"),
     )
     v2rayNPortBase = RangeConfigItem("GeneralDownload", "V2rayNPortBase", 11400, RangeValidator(1024, 65535))
+    v2rayNodePreProbe = ConfigItem("GeneralDownload", "V2rayNodePreProbe", False, BoolValidator())
+    publicProxyReverify = ConfigItem("GeneralDownload", "PublicProxyReverify", False, BoolValidator())
 
     # 分类
     isCategoryEnabled = ConfigItem("Category", "EnableCategory", False, BoolValidator())

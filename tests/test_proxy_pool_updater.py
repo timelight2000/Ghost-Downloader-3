@@ -68,7 +68,8 @@ def buildV2raynDb(dbFile: Path, nodes: list[dict]) -> None:
             f"INSERT INTO ProfileItem VALUES ({', '.join('?' * len(DB_COLUMNS))})",
             tuple(values[c] for c in DB_COLUMNS))
         connection.execute(
-            "INSERT INTO ProfileExItem (IndexId, Speed) VALUES (?, ?)", (i, node.get("Speed", 0)))
+            "INSERT INTO ProfileExItem (IndexId, Delay, Speed) VALUES (?, ?, ?)",
+            (i, node.get("Delay", 0), node.get("Speed", 0)))
     connection.commit()
     connection.close()
 
@@ -239,26 +240,54 @@ def freeRunBase(count: int = 1) -> int:
 def test_load_nodes_returns_all_without_speed_filter(tmp_path):
     dbFile = tmp_path / "guiNDB.db"
     buildV2raynDb(dbFile, [
-        {"ConfigType": 1, "Address": "a.example", "Port": "443", "Password": "u1", "Remarks": "n1", "Speed": 0},
-        {"ConfigType": 5, "Address": "b.example", "Port": "8443", "Password": "u2", "Security": "tls", "Remarks": "n2", "Speed": 12.5},
-        {"ConfigType": 99, "Address": "c.example", "Port": "443", "Remarks": "n3", "Speed": 9.0},
+        {"ConfigType": 1, "Address": "a.example", "Port": "443", "Password": "u1", "Remarks": "n1",
+         "Speed": 0, "Delay": 10},
+        {"ConfigType": 5, "Address": "b.example", "Port": "8443", "Password": "u2", "Security": "tls",
+         "Remarks": "n2", "Speed": 12.5, "Delay": 25},
+        {"ConfigType": 99, "Address": "c.example", "Port": "443", "Remarks": "n3",
+         "Speed": 9.0, "Delay": 9},
     ])
-    nodes = loadV2raynNodes(dbFile)
+    nodes = loadV2raynNodes(dbFile, tmp_path)
     assert [n.indexId for n in nodes] == [1, 2, 3]
     assert [n.isSupported for n in nodes] == [True, True, False]
+    assert [n.delay for n in nodes] == [10.0, 25.0, 9.0]
     assert nodes[0].addr == "a.example"
     assert nodes[0].port == 443
     assert nodes[0].password == "u1"
     assert nodes[1].remarks == "n2"
 
 
+def test_load_nodes_without_profile_ex_item_defaults_delay_zero(tmp_path):
+    """旧库没有 ProfileExItem 表：delay 按 0（未实测）处理，节点不进扇出。"""
+    dbFile = tmp_path / "guiNDB.db"
+    connection = sqlite3.connect(dbFile)
+    connection.execute(
+        "CREATE TABLE ProfileItem (IndexId INTEGER PRIMARY KEY, ConfigType TEXT, "
+        "Address TEXT, Port TEXT, Remarks TEXT)")
+    connection.execute("INSERT INTO ProfileItem VALUES (1, '1', 'a.example', '443', 'n1')")
+    connection.commit()
+    connection.close()
+    nodes = loadV2raynNodes(dbFile, tmp_path)
+    assert len(nodes) == 1
+    assert nodes[0].delay == 0.0
+    assert not nodes[0].isSupported
+
+
 def test_unencrypted_vless_excluded_from_fanout():
     """无加密 VLESS 被 xray 26+ 拒收：带 TLS/Reality 的可用，裸 vless 必须排除，否则整个扇出起不来。"""
-    assert not node(5).isSupported
-    assert node(5, security="tls").isSupported
-    assert node(5, sni="x.example").isSupported
-    assert node(5, publicKey="pk").isSupported
-    assert node(5, network="ws", security="xtls").isSupported
+    assert not node(5, delay=1).isSupported
+    assert node(5, security="tls", delay=1).isSupported
+    assert node(5, sni="x.example", delay=1).isSupported
+    assert node(5, publicKey="pk", delay=1).isSupported
+    assert node(5, network="ws", security="xtls", delay=1).isSupported
+
+
+def test_unmeasured_node_excluded_from_fanout():
+    """严格模式：Delay<=0（未实测/测速失败）的节点不导入扇出。"""
+    assert not node(1).isSupported
+    assert not node(1, delay=0).isSupported
+    assert not node(1, delay=-1).isSupported
+    assert node(1, delay=0.1).isSupported
 
 
 def test_load_nodes_reads_db_while_v2rayn_holds_it(tmp_path):
@@ -268,7 +297,7 @@ def test_load_nodes_reads_db_while_v2rayn_holds_it(tmp_path):
     holder = sqlite3.connect(dbFile)
     holder.execute("BEGIN IMMEDIATE")
     try:
-        nodes = loadV2raynNodes(dbFile)
+        nodes = loadV2raynNodes(dbFile, tmp_path)
     finally:
         holder.rollback()
         holder.close()
@@ -351,11 +380,37 @@ def test_build_config_maps_each_port_to_one_node():
 
 
 def test_build_config_supports_each_protocol():
-    cases = [(1, "vmess"), (3, "shadowsocks"), (4, "socks"), (5, "vless"), (6, "trojan"), (7, "hysteria2")]
+    cases = [(1, "vmess"), (3, "shadowsocks"), (4, "socks"), (5, "vless"), (6, "trojan"), (7, "hysteria")]
     for ct, protocol in cases:
         config, error = buildXrayConfig([XrayMember(node(ct, password="id"), "n", 11400)])
         assert error is None, (ct, error)
         assert config["outbounds"][0]["protocol"] == protocol
+
+
+def test_build_config_hysteria_uses_renamed_protocol_and_version():
+    """ct=7：26.x core 协议新名 hysteria，settings 与 hysteriaSettings 均要求 version=2
+    （形状经 xray 26.11.9 convert pb 实测校验：tls/reality/masquerade 变体全过）。"""
+    n = node(7, password="auth", sni="sni.example", security="reality", publicKey="pk")
+    config, error = buildXrayConfig([XrayMember(n, "n", 11400)])
+    assert error is None
+    outbound = config["outbounds"][0]
+    assert outbound["protocol"] == "hysteria"
+    assert outbound["settings"] == {"version": 2, "address": "a.example", "port": 443}
+    stream = outbound["streamSettings"]
+    assert stream["security"] == "reality"
+    assert stream["realitySettings"]["publicKey"] == "pk"
+    assert stream["hysteriaSettings"] == {"version": 2, "auth": "auth"}
+    assert "network" not in stream
+
+
+def test_build_config_hysteria_carries_masquerade_url():
+    n = node(7, password="auth", security="tls", sni="sni.example",
+             protoExtra={"MasqUrl": "https://www.example.com"})
+    config, error = buildXrayConfig([XrayMember(n, "n", 11400)])
+    assert error is None
+    stream = config["outbounds"][0]["streamSettings"]
+    assert stream["security"] == "tls"
+    assert stream["hysteriaSettings"]["masquerade"] == {"type": "url", "url": "https://www.example.com"}
 
 
 def test_build_config_vless_reality_fills_flow_and_key():
@@ -713,6 +768,11 @@ def test_parse_fatal_node_reads_last_failure(tmp_path):
         "Failed to start: main: ... unknown config id: hysteria2\n",
         encoding="utf-8")
     assert ppu.parseFatalNode(logFile) == (7, None)
+    # 26.x core 更名后的新名同样要能定位到 CT=7
+    logFile.write_text(
+        "Failed to start: main: ... unknown config id: hysteria\n",
+        encoding="utf-8")
+    assert ppu.parseFatalNode(logFile) == (7, None)
     logFile.write_text("Failed to start: main: port already in use\n", encoding="utf-8")
     assert ppu.parseFatalNode(logFile) == (None, None)
     assert ppu.parseFatalNode(tmp_path / "missing.log") == (None, None)
@@ -740,7 +800,8 @@ def test_refresh_pool_merges_live_proxies(tmp_path, loopbackProxy, httpServer):
     poolFile.write_text("stale content", encoding="utf-8")
     try:
         result = refreshPool(tmp_path / "v2rayn-missing", sourceFile, poolFile,
-                             tmp_path / "xray", 11400, probeTarget=target, publicTimeout=5.0)
+                             tmp_path / "xray", 11400, probeTarget=target, publicTimeout=5.0,
+                             reverifyPublic=True)
     finally:
         dead.close()
     proxies = [line for line in poolFile.read_text(encoding="utf-8").splitlines()
@@ -766,7 +827,8 @@ def test_refresh_pool_keeps_pool_when_nothing_alive(tmp_path, httpServer):
     poolFile.write_text("precious old pool", encoding="utf-8")
     try:
         result = refreshPool(tmp_path / "v2rayn-missing", sourceFile, poolFile,
-                             tmp_path / "xray", 11400, probeTarget=target, publicTimeout=3.0)
+                             tmp_path / "xray", 11400, probeTarget=target, publicTimeout=3.0,
+                             reverifyPublic=True)
     finally:
         dead.close()
     assert not result.isPoolSaved
@@ -786,8 +848,8 @@ def test_refresh_pool_pre_probes_nodes_before_fanout(tmp_path, monkeypatch,
     v2raynDir = tmp_path / "v2rayn"
     (v2raynDir / "guiConfigs").mkdir(parents=True)
     buildV2raynDb(v2raynDir / "guiConfigs" / "guiNDB.db", [
-        {"ConfigType": 1, "Address": "127.0.0.1", "Port": str(port), "Remarks": "alive"},
-        {"ConfigType": 1, "Address": "127.0.0.1", "Port": str(deadPort), "Remarks": "dead"},
+        {"ConfigType": 1, "Address": "127.0.0.1", "Port": str(port), "Remarks": "alive", "Delay": 10},
+        {"ConfigType": 1, "Address": "127.0.0.1", "Port": str(deadPort), "Remarks": "dead", "Delay": 10},
     ])
     xrayExe = v2raynDir / "bin" / "xray" / "xray.exe"
     xrayExe.parent.mkdir(parents=True)
@@ -807,7 +869,8 @@ def test_refresh_pool_pre_probes_nodes_before_fanout(tmp_path, monkeypatch,
     try:
         result = refreshPool(v2raynDir, sourceFile, poolFile, tmp_path / "xray",
                              freeRunBase(1), probeTarget=httpServer.url,
-                             localTimeout=5.0, publicTimeout=5.0, portWait=1.0)
+                             localTimeout=5.0, publicTimeout=5.0, portWait=1.0,
+                             preProbe=True, reverifyPublic=True)
     finally:
         if captured.get("pid") is not None:
             stopXray(captured["pid"])
@@ -822,6 +885,143 @@ def test_refresh_pool_pre_probes_nodes_before_fanout(tmp_path, monkeypatch,
     proxies = [line for line in poolFile.read_text(encoding="utf-8").splitlines()
                if line and not line.startswith("#")]
     assert proxies == [f"http://127.0.0.1:{loopbackProxy.port}"]
+
+
+def test_refresh_pool_trusts_delay_without_pre_probe(tmp_path, monkeypatch):
+    """预探测关闭（默认）：delay>0 的节点直接进扇出配置，服务器不可达也不预剔除。"""
+    dead = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    dead.bind(("127.0.0.1", 0))
+    dead.listen(0)
+    deadPort = dead.getsockname()[1]
+    dead.close()
+    v2raynDir = tmp_path / "v2rayn"
+    (v2raynDir / "guiConfigs").mkdir(parents=True)
+    buildV2raynDb(v2raynDir / "guiConfigs" / "guiNDB.db", [
+        {"ConfigType": 1, "Address": "127.0.0.1", "Port": str(deadPort), "Remarks": "dead", "Delay": 10},
+    ])
+    xrayExe = v2raynDir / "bin" / "xray" / "xray.exe"
+    xrayExe.parent.mkdir(parents=True)
+    xrayExe.write_bytes(b"fake")
+
+    captured: dict = {}
+
+    def fakeStartXray(command, logFile, readyPort=0, readyTimeout=20.0):
+        captured["config"] = json.loads(Path(command[3]).read_text(encoding="utf-8"))
+        captured["pid"] = startXray(longRunningCommand(), logFile)
+        return captured["pid"]
+
+    monkeypatch.setattr(ppu, "startXray", fakeStartXray)
+    sourceFile = tmp_path / "source.txt"
+    sourceFile.write_text("# empty\n", encoding="utf-8")
+    poolFile = tmp_path / "proxy.txt"
+    try:
+        result = refreshPool(v2raynDir, sourceFile, poolFile, tmp_path / "xray",
+                             freeRunBase(1), probeTarget="http://127.0.0.1:1/never",
+                             localTimeout=2.0, publicTimeout=2.0, portWait=1.0)
+    finally:
+        if captured.get("pid") is not None:
+            stopXray(captured["pid"])
+            waitForDead(captured["pid"])
+    # 未开预探测：死节点照进扇出（信任 v2rayN 实测），可用性由池内换代理兜底
+    assert len(captured["config"]["inbounds"]) == 1
+    assert result.localTotal == 1
+
+
+def test_refresh_pool_strict_mode_imports_nothing_when_unmeasured(tmp_path):
+    """严格模式：库中无 delay>0 节点时一个不导入（不建扇出），并明确告警。"""
+    v2raynDir = tmp_path / "v2rayn"
+    (v2raynDir / "guiConfigs").mkdir(parents=True)
+    buildV2raynDb(v2raynDir / "guiConfigs" / "guiNDB.db", [
+        {"ConfigType": 1, "Address": "a.example", "Port": "443", "Remarks": "untested", "Delay": 0},
+        {"ConfigType": 1, "Address": "b.example", "Port": "443", "Remarks": "failed", "Delay": -1},
+    ])
+    xrayExe = v2raynDir / "bin" / "xray" / "xray.exe"
+    xrayExe.parent.mkdir(parents=True)
+    xrayExe.write_bytes(b"fake")
+    sourceFile = tmp_path / "source.txt"
+    sourceFile.write_text("# empty\n", encoding="utf-8")
+    poolFile = tmp_path / "proxy.txt"
+    result = refreshPool(v2raynDir, sourceFile, poolFile, tmp_path / "xray", 11400)
+    assert result.localTotal == 0
+    assert any("未实测或测速失败" in w for w in result.warnings)
+    assert not result.isPoolSaved
+    assert not (tmp_path / "xray" / "manifest.json").exists()
+
+
+def test_refresh_pool_warns_unbuildable_protocols(tmp_path, monkeypatch):
+    """delay>0 但扇出无法表达的协议（如 TUIC）：其余节点照常导入，被跳过的按 CT 告警。"""
+    v2raynDir = tmp_path / "v2rayn"
+    (v2raynDir / "guiConfigs").mkdir(parents=True)
+    buildV2raynDb(v2raynDir / "guiConfigs" / "guiNDB.db", [
+        {"ConfigType": 8, "Address": "a.example", "Port": "443", "Password": "p", "Remarks": "tuic", "Delay": 30},
+        {"ConfigType": 1, "Address": "b.example", "Port": "443", "Remarks": "vmess", "Delay": 10},
+    ])
+    xrayExe = v2raynDir / "bin" / "xray" / "xray.exe"
+    xrayExe.parent.mkdir(parents=True)
+    xrayExe.write_bytes(b"fake")
+
+    captured: dict = {}
+
+    def fakeStartXray(command, logFile, readyPort=0, readyTimeout=20.0):
+        captured["config"] = json.loads(Path(command[3]).read_text(encoding="utf-8"))
+        captured["pid"] = startXray(longRunningCommand(), logFile)
+        return captured["pid"]
+
+    monkeypatch.setattr(ppu, "startXray", fakeStartXray)
+    sourceFile = tmp_path / "source.txt"
+    sourceFile.write_text("# empty\n", encoding="utf-8")
+    poolFile = tmp_path / "proxy.txt"
+    try:
+        result = refreshPool(v2raynDir, sourceFile, poolFile, tmp_path / "xray",
+                             freeRunBase(1), probeTarget="http://127.0.0.1:1/never",
+                             localTimeout=2.0, publicTimeout=2.0, portWait=1.0)
+    finally:
+        if captured.get("pid") is not None:
+            stopXray(captured["pid"])
+            waitForDead(captured["pid"])
+    assert len(captured["config"]["inbounds"]) == 1
+    assert [o["protocol"] for o in captured["config"]["outbounds"][:1]] == ["vmess"]
+    assert any("扇出无法表达" in w and "CT=8" in w for w in result.warnings)
+
+
+def test_refresh_pool_public_source_as_is_without_reverify(tmp_path):
+    """再验证关闭（默认）：公网源原样并入池（含实测不可达的条目），不逐条外连。"""
+    dead = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    dead.bind(("127.0.0.1", 0))
+    dead.listen(0)
+    deadPort = dead.getsockname()[1]
+    dead.close()
+    sourceFile = tmp_path / "source.txt"
+    sourceFile.write_text(
+        f"http://127.0.0.1:{deadPort}\n"
+        f"socks5://127.0.0.1:{deadPort}\n",
+        encoding="utf-8")
+    poolFile = tmp_path / "proxy.txt"
+    try:
+        result = refreshPool(tmp_path / "v2rayn-missing", sourceFile, poolFile,
+                             tmp_path / "xray", 11400)
+    finally:
+        dead.close()
+    assert result.publicTotal == 2
+    assert result.publicAlive == 2
+    proxies = [line for line in poolFile.read_text(encoding="utf-8").splitlines()
+               if line and not line.startswith("#")]
+    assert proxies == [f"http://127.0.0.1:{deadPort}", f"socks5://127.0.0.1:{deadPort}"]
+
+
+def test_sweep_orphan_fanout_kills_only_fingerprinted():
+    """清扫只杀命令行含扇出配置指纹的 xray：读不到命令行的（提升权限）、
+    v2rayN 自带的、端口不在窗口内的，一律不碰。"""
+    killed: list[int] = []
+    ourCmd = ('D:\\app\\GhostDownloader\\proxy_pool_xray\\xray.exe run -c '
+              '"D:\\app\\GhostDownloader\\proxy_pool_xray\\xray_pool.json"')
+    v2raynCmd = 'D:\\opencode\\myproxy\\v2rayN-windows-64\\bin\\xray\\xray.exe run -c config.json'
+    n = ppu.sweepOrphanFanout(11400, window=1024,
+                              listening={11400: {100}, 11401: {200}, 11402: {300}, 14000: {400}},
+                              xrayCmdLines={100: ourCmd, 200: v2raynCmd, 300: "", 400: ourCmd},
+                              kill=killed.append)
+    assert n == 1
+    assert killed == [100]
 
 
 # ============================================================ Actor
