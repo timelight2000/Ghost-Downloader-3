@@ -1024,6 +1024,27 @@ def test_sweep_orphan_fanout_kills_only_fingerprinted():
     assert killed == [100]
 
 
+def test_run_system_text_tolerates_gbk_output(tmp_path):
+    """系统工具按系统代码页输出（中文 Windows 为 GBK），进程却可能处于 UTF-8 模式
+    （PYTHONUTF8=1）：解码不得抛异常，ASCII 内容不得丢失——丢了则清扫端口表为空，
+    孤儿 xray 清扫静默失效（实测启动时报 UnicodeDecodeError）。"""
+    script = tmp_path / "gbk_tool.py"
+    script.write_text(
+        "import sys\n"
+        "sys.stdout.buffer.write(\n"
+        "    '  协议  本地地址'.encode('gbk')\n"
+        "    + b'\\r\\nTCP    0.0.0.0:11400    0.0.0.0:0    LISTENING    123\\r\\n')",
+        encoding="utf-8")
+    text = ppu._runSystemText([sys.executable, str(script)], 10)
+    assert "TCP" in text and "11400" in text and "LISTENING" in text
+
+
+def test_run_system_text_returns_empty_on_failure():
+    """工具退出非零或启动失败都返回空串：调用方按"无数据"兜底，不得中断刷新。"""
+    assert ppu._runSystemText([sys.executable, "-c", "import sys; sys.exit(3)"], 10) == ""
+    assert ppu._runSystemText(["definitely-not-a-real-tool-xyz"], 10) == ""
+
+
 # ============================================================ Actor
 
 def test_updater_refresh_reports_result(config, tmp_path, qtbot):

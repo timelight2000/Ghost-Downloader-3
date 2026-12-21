@@ -554,18 +554,30 @@ def startXray(command: list[str], logFile: Path,
         time.sleep(0.25)
 
 
+def _runSystemText(args: list[str], timeout: float) -> str:
+    """运行系统工具并宽容解码 stdout，返回文本；失败返回空串。
+
+    netstat/tasklist/powershell 按系统代码页输出（中文 Windows 为 GBK），而本进程
+    可能运行在 UTF-8 模式（PYTHONUTF8=1、Python 3.15+ 默认）：subprocess 的 text=True
+    按进程编码解码，遇到 GBK 字节会在 reader 线程抛 UnicodeDecodeError 并丢失整份
+    输出（实测致清扫端口表为空、孤儿 xray 清扫静默失效）。按字节读取再宽容解码：
+    解析只依赖 ASCII token（端口/PID/状态/路径指纹），非 ASCII 表头行乱码无影响。
+    """
+    try:
+        r = subprocess.run(args, capture_output=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return r.stdout.decode("utf-8", errors="replace")
+
+
 def isXrayAlive(pid: int) -> bool:
     """探测指定 pid 是否存活。任何异常（含 tasklist 偶发 stdout 为空）都按"不存活"处理：
     本函数只是探活，抛异常会中断调用方的扇出重建（实测曾致 xray 挂掉后池更新静默失败）。"""
     if pid <= 0:
         return False
     if os.name == "nt":
-        try:
-            r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
-                               capture_output=True, text=True, timeout=8)
-        except (OSError, subprocess.SubprocessError):
-            return False
-        for line in (r.stdout or "").splitlines():
+        output = _runSystemText(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], 8)
+        for line in output.splitlines():
             parts = [p.strip() for p in line.split(",")]
             if len(parts) >= 2 and parts[1].strip('"') == str(pid):
                 return True
@@ -654,12 +666,8 @@ def parseFatalNode(logFile: Path) -> tuple[int | None, int | None]:
 
 def _listeningPids() -> dict[int, set[int]]:
     """netstat -ano 解析：本地端口 -> 正在 LISTENING 的 pid 集合（仅 Windows）。"""
-    try:
-        r = subprocess.run(["netstat", "-ano"], capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return {}
     result: dict[int, set[int]] = {}
-    for line in (r.stdout or "").splitlines():
+    for line in _runSystemText(["netstat", "-ano"], 10).splitlines():
         parts = line.split()
         if len(parts) < 5 or parts[3] != "LISTENING":
             continue
@@ -680,12 +688,8 @@ def _xrayCmdLines() -> dict[int, str]:
     command = ["powershell", "-NoProfile", "-Command",
                "Get-CimInstance Win32_Process -Filter \"Name='xray.exe'\" | "
                "ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }"]
-    try:
-        r = subprocess.run(command, capture_output=True, text=True, timeout=20)
-    except (OSError, subprocess.SubprocessError):
-        return {}
     result: dict[int, str] = {}
-    for line in (r.stdout or "").splitlines():
+    for line in _runSystemText(command, 20).splitlines():
         pidStr, _, cmd = line.partition("|")
         with suppress(ValueError):
             result[int(pidStr)] = cmd
