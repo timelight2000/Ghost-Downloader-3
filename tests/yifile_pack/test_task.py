@@ -16,6 +16,7 @@ from yifile_pack import extract as yifile_extract
 from yifile_pack.decrypt import CHUNK, makeKey
 from yifile_pack.extract import (
     ExtractError,
+    ExtractResult,
     extract,
     extractLink,
     parseSharePage,
@@ -210,6 +211,104 @@ async def test_extract_fails_after_wrong_captcha(fakeYifile, monkeypatch):
         await extract("https://www.yifile.com/f/abc123", cookie="")
 
     assert exc.value.reason == "captcha"
+
+
+# ── 验证码分享走浏览器路径（CF bot 信任）：决策与降级 ──
+
+async def test_extract_captcha_share_uses_browser_when_available(fakeYifile, monkeypatch):
+    """验证码分享：分享页判定需要验证码后交浏览器路径（过 CF + 模板 OCR 提交），
+    不发出 curl 验证码请求（curl 无 CF 信任，提交正确码也 NO|1）。"""
+    base = await fakeYifile(withCaptcha=True, validCode="1234")
+    monkeypatch.setattr(yifile_extract, "YIFILE_ORIGIN", base)
+    browserCalls: list[str] = []
+
+    async def _browser(shareUrl: str, cookie: str, password: str):
+        browserCalls.append(shareUrl)
+        return ExtractResult(dl3=f"{base}/file", name="sample.7z",
+                             size=0, encrypted=True, password=password)
+
+    monkeypatch.setattr("yifile_pack.browser_extract.extractWithBrowser", _browser)
+    origGetCaptcha = yifile_extract.getCaptcha
+    captchaCalls = 0
+
+    async def _countingCaptcha(*_args, **_kwargs):
+        nonlocal captchaCalls
+        captchaCalls += 1
+        return await origGetCaptcha(*_args, **_kwargs)
+
+    monkeypatch.setattr(yifile_extract, "getCaptcha", _countingCaptcha)
+
+    result = await extract("https://www.yifile.com/f/abc123#pw-1", cookie="")
+
+    assert browserCalls == [f"{base}/f/abc123#pw-1"]
+    assert captchaCalls == 0
+    assert result.dl3 == f"{base}/file"
+
+
+async def test_extract_captcha_share_browser_captcha_failure_not_fallen_back(fakeYifile, monkeypatch):
+    """浏览器路径验证码 3 次未通过：直接上报，不回退 curl
+    （curl 无 CF 信任，重试必 NO|1，只会烧出口配额）。"""
+    base = await fakeYifile(withCaptcha=True)
+    monkeypatch.setattr(yifile_extract, "YIFILE_ORIGIN", base)
+
+    async def _browserCaptchaFail(*_args, **_kwargs):
+        raise ExtractError("captcha", "验证码未通过（浏览器路径 3 次失败）")
+
+    monkeypatch.setattr("yifile_pack.browser_extract.extractWithBrowser", _browserCaptchaFail)
+    origGetCaptcha = yifile_extract.getCaptcha
+    captchaCalls = 0
+
+    async def _countingCaptcha(*_args, **_kwargs):
+        nonlocal captchaCalls
+        captchaCalls += 1
+        return await origGetCaptcha(*_args, **_kwargs)
+
+    monkeypatch.setattr(yifile_extract, "getCaptcha", _countingCaptcha)
+
+    with pytest.raises(ExtractError) as exc:
+        await extract("https://www.yifile.com/f/abc123", cookie="")
+
+    assert exc.value.reason == "captcha"
+    assert captchaCalls == 0
+
+
+async def test_extract_pool_browser_failure_not_retried_on_next_exit(fakeYifile, monkeypatch):
+    """池出口场景：浏览器路径失败（本机执行，与出口无关）后闩锁，
+    后续出口直接走 curl 流程，不再重复拉起浏览器。"""
+    base = await fakeYifile(withCaptcha=True, validCode="ABCD")
+    monkeypatch.setattr(yifile_extract, "YIFILE_ORIGIN", base)
+    monkeypatch.setattr(yifile_extract, "recognizeCaptcha", lambda png: ("0000", True))  # 错码 -> NO|1
+    monkeypatch.setattr(yifile_extract.random, "uniform", lambda _a, _b: 0.0)
+    # 环境 NO_PROXY 含 127.0.0.1，curl 会对回环目标绕过代理直连，删掉后代理参数才生效
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    browserCalls = 0
+
+    async def _browserDown(*_args, **_kwargs):
+        nonlocal browserCalls
+        browserCalls += 1
+        raise ExtractError("browser", "browser path unavailable (test)")
+
+    monkeypatch.setattr("yifile_pack.browser_extract.extractWithBrowser", _browserDown)
+    # 首个出口可用（回环直连到假服务器，验证码被拒 NO|1），第二个是死出口
+    origRequest = yifile_extract._request
+
+    async def _firstExitDirect(jar, url, **kwargs):
+        if kwargs.get("proxy") == "http://127.0.0.1:1":
+            kwargs.pop("proxy")
+        return await origRequest(jar, url, **kwargs)
+
+    monkeypatch.setattr(yifile_extract, "_request", _firstExitDirect)
+    pool = FakePool(["http://127.0.0.1:1", "http://127.0.0.1:2"])
+    monkeypatch.setattr(yifile_extract, "getProxyPool", lambda: pool)
+
+    with pytest.raises(ExtractError) as exc:
+        await extract("https://www.yifile.com/f/abc123#pw", cookie="")
+
+    assert exc.value.reason == "other"
+    assert browserCalls == 1
+    assert [(e.url, s) for e, s in pool.released] == [
+        ("http://127.0.0.1:1", None), ("http://127.0.0.1:2", False)]
 
 
 # ── 提取走代理池：出口失败换出口，用尽直接失败（不回退本机直连） ──

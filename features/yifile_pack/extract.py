@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
-from urllib.parse import unquote, urlencode, urlparse
+from urllib.parse import quote, unquote, urlencode, urlparse
 
 from loguru import logger
 
@@ -271,15 +271,26 @@ async def extract(shareUrl: str, cookie: str) -> ExtractResult:
     """主入口。验证码全程由本地 OCR 自动识别，不做人工输入。
     无需验证码的分享直接跳过该步。
 
-    代理池开启时，提取全程（分享页/验证码/直链）走池出口：验证码从出口 IP 提交，
-    本机 IP 不消耗配额（被标记的本机 IP 即使提交正确码也返回 NO|1）。死出口
-    （网络失败）标黑后顺延下一个；验证码失败（出口 IP 被标记）不标黑，因为该
-    标记不影响直链下载（每个出口最多试一次：已试出口进 exclude 集不再被抽取）。
+    验证码分享走真实浏览器（browser_extract）：yifile zone 开启 Cloudflare
+    managed challenge，提交验证码需 CF bot 信任——只有解了 JS 挑战的真实浏览器
+    能通过，curl/wreq 提交正确码也返回 NO|1（实测对照）。浏览器不可用（系统
+    无 Chromium 系浏览器/启动失败/CF 挑战未过）时回退原 curl 流程（保持旧行为）。
+
+    代理池开启时提取走池出口：分享页/直链读取经出口 IP；验证码分享由出口取到
+    分享页判定后转浏览器路径（CF 挑战在本机 IP 解，cf_clearance 绑浏览器
+    TLS 指纹，不经池出口）。死出口（网络失败）标黑后顺延下一个；验证码失败
+    （出口 IP 被标记）不标黑，因为该标记不影响直链下载（每个出口最多试一次：
+    已试出口进 exclude 集不再被抽取）。
     池开启且出口全部失败时直接报错，不回退本机直连；池关闭时走本机直连。"""
     parsed = parseShareUrl(shareUrl)
     if parsed is None:
         raise ExtractError("other", "不是 YiFile 分享链接")
     key, password = parsed
+
+    # 浏览器路径状态：验证码分享的浏览器路径在本机执行（CF 挑战用本机 IP 解，
+    # 与池出口无关），一旦失败，换出口重试同样无意义——首个出口失败即闩锁，
+    # 后续出口直接走 curl 流程（保持旧行为）
+    browserState = {"available": True}
 
     pool = getProxyPool()
     if pool is not None:
@@ -291,7 +302,7 @@ async def extract(shareUrl: str, cookie: str) -> ExtractResult:
                 break
             tried.add(entry)
             try:
-                result = await _extractOnce(key, password, cookie, entry.url)
+                result = await _extractOnce(key, password, cookie, entry.url, browserState)
             except ExtractError as e:
                 # invalid/cookie 换出口无意义：中立归还后抛出
                 if e.reason not in ("network", "captcha"):
@@ -320,13 +331,17 @@ async def extract(shareUrl: str, cookie: str) -> ExtractResult:
             raise ExtractError("other", "代理池无可用出口，请检查 proxy.txt")
         raise ExtractError("other",
                            f"代理池 {len(tried)} 个出口全部失败（{lastError.msg}），不回退本机直连，请稍后重试")
-    return await _extractOnce(key, password, cookie, None)
+    return await _extractOnce(key, password, cookie, None, browserState)
 
 
 async def _extractOnce(key: str, password: str, cookie: str,
-                       proxy: str | None) -> ExtractResult:
-    """单出口提取：分享页 →（验证码：本地 OCR 自动识别）→ 直链。
-    每次出口独立 cookie jar（会话/CSRF 绑在出口 IP 上，不能跨出口复用）。"""
+                       proxy: str | None, browserState: dict | None = None) -> ExtractResult:
+    """单出口提取：分享页 → 直链。
+    主分支（无验证码分享：VIP/credit/免验证）：页面已带直链，一次取页即成，不碰浏览器。
+    验证码分享：真实浏览器过 CF + 模板 OCR；浏览器不可用时回退旧 curl 流程（保持旧行为）。
+    每次出口独立 cookie jar（会话/CSRF 绑在出口 IP 上，不能跨出口复用）。
+    browserState：调用级共享的浏览器路径状态；浏览器路径失败后置 available=False，
+    同一提取内的后续出口不再重试浏览器（它在本机执行，与出口无关）。"""
     jar = _makeJar(cookie)
     try:
         if proxy is not None:
@@ -338,37 +353,34 @@ async def _extractOnce(key: str, password: str, cookie: str,
             html = await getSharePage(jar, key, proxy)
         info = parseSharePage(html)
 
-        base = ""
-        # 池出口只试 1 次验证码：被标记出口提交正确码也 NO|1，重试只烧该出口
-        # 配额（参考项目实测结论）；直连保留 3 次（OCR 换图重试）
-        attempts = 1 if proxy is not None else MAX_CAPTCHA_ATTEMPTS
-        if info["hasCaptcha"]:
-            for attempt in range(1, attempts + 1):
-                png = await getCaptcha(jar, key, proxy)
-                code, confident = recognizeCaptcha(png)
-                if not code:
-                    # OCR 无果：换一张新图再试（池出口 attempts=1，直接换出口）
-                    logger.warning("YiFile 验证码 OCR 未出结果 ({}/{})，换图重试", attempt, attempts)
-                    if attempt == attempts:
-                        raise ExtractError("captcha", "验证码自动识别失败（OCR 未识别出结果），请稍后重试")
-                    continue
-                logger.info("YiFile 验证码 OCR 自动识别: {}{}", code, "" if confident else " (低置信)")
-                # 模拟人工"看图再敲字"的节奏，总时长保持随机 2~5 秒（参考项目实测防限流手段）
-                await asyncio.sleep(random.uniform(2.0, 5.0))
-                text = await postDownload(jar, info, code.strip(), proxy)
-                if text.startswith("true|"):
-                    base = text[5:]
-                    logger.info("YiFile 验证码通过（第 {} 次）", attempt)
-                    break
-                logger.warning("YiFile 验证码未通过 ({}/{}), 响应: {!r}", attempt, attempts, text[:50])
-                if attempt == attempts:
-                    raise ExtractError("captcha", "验证码未通过——该出口 IP 可能被 YiFile 限流，请稍后重试")
-        else:
-            # 无验证码表单：页面上已带直链（VIP/credit/免验证分享）
+        if not info["hasCaptcha"]:
+            # 主分支（无验证码分享）：页面上已带直链，无需浏览器
             m = re.search(r'href="([^"]*(?:dl3\.yifile\.com|/down(?:-v2)?\.html)[^"]*)"', html)
             if not m:
                 raise ExtractError("other", "页面既无验证码表单也无现成下载链接（结构可能已变化）")
             base = m.group(1)
+        else:
+            # 验证码分享走真实浏览器：yifile zone 开启 Cloudflare managed
+            # challenge，提交验证码需 CF bot 信任（只有解了 JS 挑战的浏览器
+            # 能通过，curl 提交正确码也 NO|1，实测对照）。浏览器不可用
+            # （browser 类失败）时回退旧 curl 流程，保持旧行为
+            if browserState is None:
+                browserState = {"available": True}
+            if browserState["available"]:
+                from .browser_extract import extractWithBrowser
+                sharePageUrl = f"{YIFILE_ORIGIN}/f/{key}"
+                if password:
+                    sharePageUrl += f"#{quote(password, safe='')}"
+                try:
+                    return await extractWithBrowser(sharePageUrl, cookie, password)
+                except ExtractError as e:
+                    browserState["available"] = False
+                    if e.reason != "browser":
+                        # 浏览器已走完验证码流程（3 次未通过/OCR 无果等）：
+                        # 回退 curl 必 NO|1（无 CF 信任），重试无意义
+                        raise
+                    logger.info("YiFile 浏览器提取不可用（{}），回退 curl 流程", e.msg)
+            base = await _curlCaptchaLink(jar, key, info, proxy)
 
         dl3 = extractLink(base)
         name = info["name"] or unquote(urlparse(dl3).path.split("/")[-1]) or f"yifile_{key}"
@@ -379,3 +391,32 @@ async def _extractOnce(key: str, password: str, cookie: str,
             os.remove(jar)
         except OSError:
             pass
+
+
+async def _curlCaptchaLink(jar: str, key: str, info: dict,
+                           proxy: str | None) -> str:
+    """验证码回退流程（仅浏览器路径不可用时到达）：curl 取图 + 本地 OCR 提交，
+    返回直链 base。当前 CF 现实下通常仍 NO|1（无 bot 信任），保留以维持旧行为。
+    池出口只试 1 次：被标记出口提交正确码也 NO|1，重试只烧该出口配额（参考
+    项目实测结论）；直连保留 3 次（OCR 换图重试）。"""
+    attempts = 1 if proxy is not None else MAX_CAPTCHA_ATTEMPTS
+    for attempt in range(1, attempts + 1):
+        png = await getCaptcha(jar, key, proxy)
+        code, confident = recognizeCaptcha(png)
+        if not code:
+            # OCR 无果：换一张新图再试（池出口 attempts=1，直接换出口）
+            logger.warning("YiFile 验证码 OCR 未出结果 ({}/{})，换图重试", attempt, attempts)
+            if attempt == attempts:
+                raise ExtractError("captcha", "验证码自动识别失败（OCR 未识别出结果），请稍后重试")
+            continue
+        logger.info("YiFile 验证码 OCR 自动识别: {}{}", code, "" if confident else " (低置信)")
+        # 模拟人工"看图再敲字"的节奏，总时长保持随机 2~5 秒（参考项目实测防限流手段）
+        await asyncio.sleep(random.uniform(2.0, 5.0))
+        text = await postDownload(jar, info, code.strip(), proxy)
+        if text.startswith("true|"):
+            logger.info("YiFile 验证码通过（第 {} 次）", attempt)
+            return text[5:]
+        logger.warning("YiFile 验证码未通过 ({}/{}), 响应: {!r}", attempt, attempts, text[:50])
+        if attempt == attempts:
+            raise ExtractError("captcha", "验证码未通过——该出口 IP 可能被 YiFile 限流，请稍后重试")
+    raise ExtractError("captcha", "验证码未通过")
