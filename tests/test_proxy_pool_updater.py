@@ -35,6 +35,7 @@ from app.services.proxy_pool_updater import (
     loadV2raynNodes,
     parseProbeOutput,
     parseProxyLine,
+    probeNodesReachable,
     probeProxy,
     proxyCurlArgs,
     refreshPool,
@@ -239,7 +240,7 @@ def test_load_nodes_returns_all_without_speed_filter(tmp_path):
     dbFile = tmp_path / "guiNDB.db"
     buildV2raynDb(dbFile, [
         {"ConfigType": 1, "Address": "a.example", "Port": "443", "Password": "u1", "Remarks": "n1", "Speed": 0},
-        {"ConfigType": 5, "Address": "b.example", "Port": "8443", "Password": "u2", "Remarks": "n2", "Speed": 12.5},
+        {"ConfigType": 5, "Address": "b.example", "Port": "8443", "Password": "u2", "Security": "tls", "Remarks": "n2", "Speed": 12.5},
         {"ConfigType": 99, "Address": "c.example", "Port": "443", "Remarks": "n3", "Speed": 9.0},
     ])
     nodes = loadV2raynNodes(dbFile)
@@ -249,6 +250,15 @@ def test_load_nodes_returns_all_without_speed_filter(tmp_path):
     assert nodes[0].port == 443
     assert nodes[0].password == "u1"
     assert nodes[1].remarks == "n2"
+
+
+def test_unencrypted_vless_excluded_from_fanout():
+    """无加密 VLESS 被 xray 26+ 拒收：带 TLS/Reality 的可用，裸 vless 必须排除，否则整个扇出起不来。"""
+    assert not node(5).isSupported
+    assert node(5, security="tls").isSupported
+    assert node(5, sni="x.example").isSupported
+    assert node(5, publicKey="pk").isSupported
+    assert node(5, network="ws", security="xtls").isSupported
 
 
 def test_load_nodes_reads_db_while_v2rayn_holds_it(tmp_path):
@@ -263,6 +273,67 @@ def test_load_nodes_reads_db_while_v2rayn_holds_it(tmp_path):
         holder.rollback()
         holder.close()
     assert len(nodes) == 1
+
+
+# ============================================================ 节点连通预探测
+
+def tcpListener() -> tuple[socket.socket, int]:
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(16)
+    return listener, listener.getsockname()[1]
+
+
+def test_probe_nodes_reachable_filters_unreachable_and_dedups(tmp_path):
+    """只保留服务器端口真可达的节点；同服务器多节点共享一次探测；顺序不变。"""
+    listener, port = tcpListener()
+    dead = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    dead.bind(("127.0.0.1", 0))
+    dead.listen(0)
+    deadPort = dead.getsockname()[1]
+    dead.close()
+    try:
+        nodes = [
+            V2raynNode(indexId=1, ct=1, addr="127.0.0.1", port=port, remarks="ok"),
+            V2raynNode(indexId=2, ct=1, addr="127.0.0.1", port=deadPort, remarks="dead"),
+            V2raynNode(indexId=3, ct=1, addr="127.0.0.1", port=port, remarks="dup"),
+            V2raynNode(indexId=4, ct=1, addr="", port=0, remarks="noaddr"),
+        ]
+        kept = probeNodesReachable(nodes, tmp_path / "xray")
+    finally:
+        listener.close()
+    assert [n.indexId for n in kept] == [1, 3]
+    cache = json.loads((tmp_path / "xray" / "node_reach_cache.json").read_text(encoding="utf-8"))
+    assert set(cache) == {f"127.0.0.1:{port}"}
+
+
+def test_probe_nodes_reachable_cache_skips_reprobe(tmp_path):
+    """TTL 内走缓存不再拨号：服务器随后下线，5 分钟内 heal 重建节点集保持可复用。"""
+    listener, port = tcpListener()
+    nodes = [V2raynNode(indexId=1, ct=1, addr="127.0.0.1", port=port, remarks="ok")]
+    try:
+        assert len(probeNodesReachable(nodes, tmp_path / "xray")) == 1
+    finally:
+        listener.close()
+    # 监听器已关闭但缓存未过期：不再拨号，节点仍保留（与当前扇出一致可复用）
+    assert len(probeNodesReachable(nodes, tmp_path / "xray")) == 1
+
+
+def test_probe_nodes_reachable_expired_cache_reprobes(tmp_path):
+    """过期缓存记录被丢弃：重新拨号，恢复上线的节点立即可用。"""
+    xrayDir = tmp_path / "xray"
+    xrayDir.mkdir()
+    (xrayDir / "node_reach_cache.json").write_text(
+        json.dumps({f"127.0.0.1:1": time.time() - ppu.REACH_CACHE_TTL - 60}), encoding="utf-8")
+    listener, port = tcpListener()
+    try:
+        nodes = [V2raynNode(indexId=1, ct=1, addr="127.0.0.1", port=port, remarks="ok"),
+                 V2raynNode(indexId=2, ct=1, addr="127.0.0.1", port=1, remarks="expired")]
+        kept = probeNodesReachable(nodes, xrayDir)
+    finally:
+        listener.close()
+    # 节点 1 重拨成功保留；节点 2 过期记录重拨后拒连，剔除
+    assert [n.indexId for n in kept] == [1]
 
 
 # ============================================================ xray 配置
@@ -401,6 +472,98 @@ def test_start_xray_missing_binary_returns_none(tmp_path):
     assert startXray([str(tmp_path / "nope.exe"), "run"], tmp_path / "log.txt") is None
 
 
+def test_start_xray_ready_port_waits_for_listener(tmp_path):
+    """readyPort 模式：端口开始监听才返回 pid（监听晚于进程启动出现）。"""
+    port = freePort()
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    ready = threading.Event()
+
+    def delayedListen():
+        time.sleep(0.5)
+        listener.bind(("127.0.0.1", port))
+        listener.listen(4)
+        ready.set()
+
+    thread = threading.Thread(target=delayedListen, daemon=True)
+    thread.start()
+    pid = startXray(longRunningCommand(), tmp_path / "x.log",
+                    readyPort=port, readyTimeout=10)
+    try:
+        assert pid is not None
+        assert ready.is_set()
+    finally:
+        stopXray(pid)
+        waitForDead(pid)
+        listener.close()
+
+
+def test_start_xray_ready_port_none_when_process_dies_late(tmp_path):
+    """进程在端口监听前退出（配置被 core 拒收）：必须返回 None 而不是"暂活"pid。
+
+    旧实现固定睡 0.5s 再探活，配置加载慢于 0.5s 时漏判，死 pid 写进 manifest。
+    """
+    shortLived = [sys.executable, "-c", "import time; time.sleep(0.4)"]
+    started = time.monotonic()
+    pid = startXray(shortLived, tmp_path / "x.log",
+                    readyPort=freePort(), readyTimeout=10)
+    assert pid is None
+    assert time.monotonic() - started < 5
+
+
+def test_start_xray_ready_port_timeout_kills_process(tmp_path):
+    """超时端口仍未监听：杀掉进程并返回 None，不留占端口的僵尸进程。"""
+    assert startXray(longRunningCommand(), tmp_path / "x.log",
+                     readyPort=freePort(), readyTimeout=0.8) is None
+
+
+def test_ensure_xray_real_start_survives_late_config_rejection(tmp_path):
+    """真实启动路径回归：xray 熬过旧 0.5s 探活窗口后才因配置被拒而退出
+    （3844 节点扇出实测场景），必须定位排除坏节点并重建，而不是写死 pid。"""
+    xrayDir = tmp_path / "xray"
+    xrayDir.mkdir()
+    impl = xrayDir / "fake_xray_impl.py"
+    impl.write_text(
+        "import json, socket, sys, time\n"
+        "configFile = sys.argv[sys.argv.index('-c') + 1]\n"
+        "cfg = json.load(open(configFile, encoding='utf-8'))\n"
+        "port = cfg['inbounds'][0]['port']\n"
+        "state = configFile + '.runs'\n"
+        "try:\n"
+        "    runs = int(open(state, encoding='utf-8').read() or '0')\n"
+        "except OSError:\n"
+        "    runs = 0\n"
+        "runs += 1\n"
+        "open(state, 'w', encoding='utf-8').write(str(runs))\n"
+        "if runs == 1:\n"
+        "    time.sleep(0.8)\n"
+        "    print('Failed to start: main: failed to load config files: [c] > infra/conf: '\n"
+        "          'failed to build outbound config with tag out0 > infra/conf: '\n"
+        "          'REALITY only supports RAW, XHTTP and gRPC for now.', flush=True)\n"
+        "    sys.exit(1)\n"
+        "s = socket.socket()\n"
+        "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+        "s.bind(('127.0.0.1', port))\n"
+        "s.listen(16)\n"
+        "time.sleep(300)\n",
+        encoding="utf-8")
+    bat = xrayDir / "xray.bat"
+    bat.write_text(f'@echo off\r\n"{sys.executable}" "{impl}" %*\r\n', encoding="ascii")
+    bad = V2raynNode(indexId=1, ct=5, addr="b.example", port=443, password="id1",
+                     network="ws", security="reality", remarks="bad-reality-ws")
+    good = V2raynNode(indexId=2, ct=1, addr="g.example", port=443,
+                      password="id2", remarks="good")
+    try:
+        members, reused = ensureXray([bad, good], bat, xrayDir, freePort())
+        assert reused is False
+        assert [m.node.indexId for m in members] == [2]
+        dropped = json.loads((xrayDir / "dropped_nodes.json").read_text(encoding="utf-8"))
+        assert dropped == {"cts": [], "nodeIds": [1]}
+        assert isXrayAlive(manifestPid(xrayDir))
+    finally:
+        stopXray(manifestPid(xrayDir))
+        waitForDead(manifestPid(xrayDir))
+
+
 def ensureWithFakeXray(xrayDir: Path, nodes: list[V2raynNode], portBase: int):
     def start(configFile):
         return startXray(longRunningCommand(), xrayDir / "xray.log")
@@ -463,6 +626,98 @@ def test_ensure_xray_recovers_stale_manifest(tmp_path):
         waitForDead(manifestPid(xrayDir))
 
 
+def test_ensure_xray_drops_unsupported_protocol_and_reuses(tmp_path):
+    """core 不支持某协议（unknown config id）：排除该协议节点后重建，排除记录落盘，再次调用直接复用进程。"""
+    xrayDir = tmp_path / "xray"
+    xrayDir.mkdir()
+    calls = {"n": 0}
+
+    def start(configFile):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            (xrayDir / "xray_pool.log").write_text(
+                "Xray 26.11.9 (Xray, Penetrates Everything.)\n"
+                "Failed to start: main: failed to load config files: [c] > infra/conf: "
+                "failed to build outbound config with tag out1 > infra/conf: "
+                "unknown config id: hysteria2\n",
+                encoding="utf-8")
+            return None
+        return startXray(longRunningCommand(), xrayDir / "xray_pool.log")
+
+    nodes = [V2raynNode(1, 1, "a.example", 443, remarks="vmess"),
+             V2raynNode(2, 7, "b.example", 443, password="pw", remarks="hysteria2")]
+    try:
+        members, reused = ensureXray(nodes, xrayDir / "xray.exe", xrayDir, freePort(), start=start)
+        assert reused is False
+        assert calls["n"] == 2
+        assert [m.node.ct for m in members] == [1]
+        dropped = json.loads((xrayDir / "dropped_nodes.json").read_text(encoding="utf-8"))
+        assert dropped == {"cts": [7], "nodeIds": []}
+        members2, reused2 = ensureXray(nodes, xrayDir / "xray.exe", xrayDir, freePort(), start=start)
+        assert reused2 is True
+        assert calls["n"] == 2
+        assert [m.node.ct for m in members2] == [1]
+    finally:
+        stopXray(manifestPid(xrayDir))
+        waitForDead(manifestPid(xrayDir))
+
+
+def test_ensure_xray_drops_single_bad_node_and_reuses(tmp_path):
+    """单个节点配置被新 core 拒收（tag 定位）：只排除该节点，同协议其余节点保留。"""
+    xrayDir = tmp_path / "xray"
+    xrayDir.mkdir()
+    calls = {"n": 0}
+
+    def start(configFile):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            (xrayDir / "xray_pool.log").write_text(
+                "Xray 26.11.9\n"
+                "Failed to start: main: failed to load config files: [c] > infra/conf: "
+                "failed to build outbound config with tag out1 > infra/conf: "
+                "failed to build stream settings for outbound detour > "
+                "Failed to build TLS config.\n",
+                encoding="utf-8")
+            return None
+        return startXray(longRunningCommand(), xrayDir / "xray_pool.log")
+
+    nodes = [V2raynNode(1, 5, "a.example", 443, password="id1", sni="a.example", remarks="good"),
+             V2raynNode(2, 5, "b.example", 443, password="id2", sni="b.example", remarks="bad"),
+             V2raynNode(3, 5, "c.example", 443, password="id3", sni="c.example", remarks="good2")]
+    try:
+        members, reused = ensureXray(nodes, xrayDir / "xray.exe", xrayDir, freePort(), start=start)
+        assert reused is False
+        assert calls["n"] == 2
+        assert [m.node.indexId for m in members] == [1, 3]
+        dropped = json.loads((xrayDir / "dropped_nodes.json").read_text(encoding="utf-8"))
+        assert dropped == {"cts": [], "nodeIds": [2]}
+        members2, reused2 = ensureXray(nodes, xrayDir / "xray.exe", xrayDir, freePort(), start=start)
+        assert reused2 is True
+        assert calls["n"] == 2
+        assert [m.node.indexId for m in members2] == [1, 3]
+    finally:
+        stopXray(manifestPid(xrayDir))
+        waitForDead(manifestPid(xrayDir))
+
+
+def test_parse_fatal_node_reads_last_failure(tmp_path):
+    logFile = tmp_path / "xray_pool.log"
+    logFile.write_text(
+        "Xray 26.11.9\n"
+        "Failed to start: main: ... unknown config id: trojan\n"
+        "Xray 26.11.9\n"
+        "Failed to start: main: ... failed to build outbound config with tag out5 ...\n",
+        encoding="utf-8")
+    assert ppu.parseFatalNode(logFile) == (None, 5)
+    logFile.write_text(
+        "Failed to start: main: ... unknown config id: hysteria2\n",
+        encoding="utf-8")
+    assert ppu.parseFatalNode(logFile) == (7, None)
+    logFile.write_text("Failed to start: main: port already in use\n", encoding="utf-8")
+    assert ppu.parseFatalNode(logFile) == (None, None)
+    assert ppu.parseFatalNode(tmp_path / "missing.log") == (None, None)
+
+
 # ============================================================ 整体刷新
 
 def test_refresh_pool_merges_live_proxies(tmp_path, loopbackProxy, httpServer):
@@ -519,6 +774,56 @@ def test_refresh_pool_keeps_pool_when_nothing_alive(tmp_path, httpServer):
     assert any("保留现有池文件" in w for w in result.warnings)
 
 
+def test_refresh_pool_pre_probes_nodes_before_fanout(tmp_path, monkeypatch,
+                                                      loopbackProxy, httpServer):
+    """扇出只建给真可达节点：死节点不分配扇出端口，也不进可用性探测。"""
+    listener, port = tcpListener()
+    dead = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    dead.bind(("127.0.0.1", 0))
+    dead.listen(0)
+    deadPort = dead.getsockname()[1]
+    dead.close()
+    v2raynDir = tmp_path / "v2rayn"
+    (v2raynDir / "guiConfigs").mkdir(parents=True)
+    buildV2raynDb(v2raynDir / "guiConfigs" / "guiNDB.db", [
+        {"ConfigType": 1, "Address": "127.0.0.1", "Port": str(port), "Remarks": "alive"},
+        {"ConfigType": 1, "Address": "127.0.0.1", "Port": str(deadPort), "Remarks": "dead"},
+    ])
+    xrayExe = v2raynDir / "bin" / "xray" / "xray.exe"
+    xrayExe.parent.mkdir(parents=True)
+    xrayExe.write_bytes(b"fake")
+
+    captured: dict = {}
+
+    def fakeStartXray(command, logFile, readyPort=0, readyTimeout=20.0):
+        captured["config"] = json.loads(Path(command[3]).read_text(encoding="utf-8"))
+        captured["pid"] = startXray(longRunningCommand(), logFile)
+        return captured["pid"]
+
+    monkeypatch.setattr(ppu, "startXray", fakeStartXray)
+    sourceFile = tmp_path / "source.txt"
+    sourceFile.write_text(f"http://127.0.0.1:{loopbackProxy.port}\n", encoding="utf-8")
+    poolFile = tmp_path / "proxy.txt"
+    try:
+        result = refreshPool(v2raynDir, sourceFile, poolFile, tmp_path / "xray",
+                             freeRunBase(1), probeTarget=httpServer.url,
+                             localTimeout=5.0, publicTimeout=5.0, portWait=1.0)
+    finally:
+        if captured.get("pid") is not None:
+            stopXray(captured["pid"])
+            waitForDead(captured["pid"])
+        listener.close()
+    # 死节点被预探测剔除：扇出配置只有一个成员
+    assert len(captured["config"]["inbounds"]) == 1
+    assert result.localTotal == 1
+    # 假 xray 不监听扇出端口 → 本地 0 可用，但公网代理照常并入池
+    assert result.localAlive == 0
+    assert result.publicAlive == 1
+    proxies = [line for line in poolFile.read_text(encoding="utf-8").splitlines()
+               if line and not line.startswith("#")]
+    assert proxies == [f"http://127.0.0.1:{loopbackProxy.port}"]
+
+
 # ============================================================ Actor
 
 def test_updater_refresh_reports_result(config, tmp_path, qtbot):
@@ -545,3 +850,40 @@ def test_updater_shutdown_stops_own_xray(tmp_path):
     ProxyPoolUpdater(xrayDir).shutdown()
     waitForDead(pid)
     assert not isXrayAlive(pid)
+
+
+def test_watcher_requests_heal_when_xray_dies(tmp_path, qtbot):
+    """扇出 xray 运行中死亡：探活发现后请求重建池，用户侧表现为代理池自动恢复可用。"""
+    xrayDir = tmp_path / "xray"
+    xrayDir.mkdir()
+    pid = startXray(longRunningCommand(), xrayDir / "xray.log")
+    ppu.saveTextAtomically(xrayDir / "manifest.json",
+                           json.dumps({"pid": pid, "nodeIds": [1], "ports": [11400]}))
+    stopXray(pid)
+    waitForDead(pid)
+    updater = ProxyPoolUpdater(xrayDir)
+    try:
+        with qtbot.waitSignal(updater.healRequested, timeout=15000):
+            updater.startWatcher(intervalSeconds=0.2)
+    finally:
+        updater.shutdown()
+
+
+def test_watcher_stays_quiet_when_xray_alive(tmp_path, qtbot):
+    """扇出 xray 存活：探活窗口内不触发重建，池不受打扰。"""
+    xrayDir = tmp_path / "xray"
+    xrayDir.mkdir()
+    pid = startXray(longRunningCommand(), xrayDir / "xray.log")
+    ppu.saveTextAtomically(xrayDir / "manifest.json",
+                           json.dumps({"pid": pid, "nodeIds": [1], "ports": [11400]}))
+    updater = ProxyPoolUpdater(xrayDir)
+    fired: list[int] = []
+    updater.healRequested.connect(lambda: fired.append(1))
+    try:
+        updater.startWatcher(intervalSeconds=0.2)
+        qtbot.wait(1200)  # 覆盖多个探活窗口
+        assert not fired
+    finally:
+        updater.shutdown()
+    stopXray(pid)
+    waitForDead(pid)

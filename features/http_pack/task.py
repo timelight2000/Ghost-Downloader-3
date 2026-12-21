@@ -24,6 +24,10 @@ from .proxy_pool import (
 )
 
 STREAM_READ_TIMEOUT = 30
+# 等待响应头的硬上限：wreq 的 read_timeout 覆盖"等待响应"，但若客户端在发请求
+# 前的内部阶段挂起（实测出现过 TCP 已建立、请求始终未发出、连接悬置数分钟），
+# 外层再兜一层，确保分片必然超时换代理而不是永久冻结在 0 字节
+RESPONSE_TIMEOUT = 90
 MAX_BAD_RANGE_RESPONSES = 3
 # 确认文件大小阶段：200 的 content-length 与探测值不符且小于此值，判定为 CDN
 # "出口 IP 冷却"错误页（如 YiFile 的 592 字节冷却页）；不小于此值视为服务端文件已更新
@@ -236,6 +240,11 @@ class HttpTaskStep(TaskStep):
             return self.subworkers[index]
         return None
 
+    def _spawnSubworker(self, subworker: HttpSubworker, writer: FileWriter) -> None:
+        """起分片任务并登记句柄：失败重试路径据此判断左侧分片是否还活着。"""
+        self._swTasks[subworker] = self._taskGroup.create_task(
+            self._runSubworker(subworker, writer))
+
     def _reassignSubworker(self) -> None:
         if self.fileSize <= 0:
             return
@@ -243,7 +252,7 @@ class HttpTaskStep(TaskStep):
         if slowest.end - slowest.position + 1 < cfg.maxReassignSize.value * 1024:
             return
         for newSw in self._splitSlowest(self._poolAdjustedCount(2)):
-            self._taskGroup.create_task(self._runSubworker(newSw, self._writer))
+            self._spawnSubworker(newSw, self._writer)
 
     def _autoSpeedUp(self) -> None:
         if self.isAccelerated or not cfg.autoSpeedUp.value:
@@ -454,7 +463,8 @@ class HttpTaskStep(TaskStep):
                     try:
                         httpPos = self.httpByteOffset + subworker.position
                         headers = {"range": f"bytes={httpPos}-", "accept-encoding": "identity"}
-                        response = await client.get(self._effectiveUrl, headers=headers)
+                        response = await asyncio.wait_for(
+                            client.get(self._effectiveUrl, headers=headers), timeout=RESPONSE_TIMEOUT)
                         gotResponse = True
                         try:
                             status = response.status.as_int()
@@ -526,7 +536,8 @@ class HttpTaskStep(TaskStep):
                     attemptBytes = 0
                     gotResponse = False
                     try:
-                        response = await client.get(self._effectiveUrl)
+                        response = await asyncio.wait_for(
+                            client.get(self._effectiveUrl), timeout=RESPONSE_TIMEOUT)
                         gotResponse = True
                         try:
                             status = response.status.as_int()
@@ -612,7 +623,8 @@ class HttpTaskStep(TaskStep):
                         headers = {"accept-encoding": "identity"}
                         if not shouldConfirmFileSize:
                             headers["range"] = f"bytes={httpPos}-{httpEnd}"
-                        response = await client.get(self._effectiveUrl, headers=headers)
+                        response = await asyncio.wait_for(
+                            client.get(self._effectiveUrl, headers=headers), timeout=RESPONSE_TIMEOUT)
                         gotResponse = True
                         try:
                             # 请求在途时可能已被左侧并入，先于状态码检查直接丢弃响应
@@ -669,7 +681,7 @@ class HttpTaskStep(TaskStep):
                             self._effectiveUrl = str(response.url)
                             if len(self.subworkers) == 1 and self.canUseRangeRequests:
                                 for newSw in self._splitSlowest(self._poolAdjustedCount(self.subworkerCount)):
-                                    self._taskGroup.create_task(self._runSubworker(newSw, writer))
+                                    self._spawnSubworker(newSw, writer)
                             async for chunk in response.stream():
                                 if isinstance(chunk, HeaderMap) or not chunk:
                                     continue
@@ -715,10 +727,20 @@ class HttpTaskStep(TaskStep):
                                 await writer.truncate(subworker.position)
                                 raise TaskError("连接已中断，已下载的内容已保留（{detail}）", detail=str(e) or type(e).__name__) from e
                             raise RangeNotSupportedError() from e
-                        # 服务器限流时仅拒绝新连接，尚未收到数据的分片留待左侧分片并入
+                        # 服务器限流时仅拒绝新连接，尚未收到数据的分片留待左侧分片并入：
+                        # 左侧任意位置只要有存活分片，它过读时就会连续并入右侧所有空分片
+                        # （已退出的空分片可被跨过；已退出的非空分片必已 TaskError 终结任务），
+                        # 本分片区间必被覆盖；左侧全部退出则无人并入，须照常轮换重试——
+                        # 否则整段区间无人认领，任务 0 字节静默挂死
+                        # （实测 19 分片 7 代理启动风暴时曾整群退出）
                         if not subworker.receivedBytes and self.subworkers[0] is not subworker:
-                            logger.info("分片请求失败，留待左侧分片并入 {}: {}", self.outputPath, e)
-                            return
+                            myIndex = self.subworkers.index(subworker)
+                            anchorAlive = any(
+                                (t := self._swTasks.get(sw)) is not None and not t.done()
+                                for sw in self.subworkers[:myIndex])
+                            if anchorAlive:
+                                logger.info("分片请求失败，留待左侧分片并入 {}: {}", self.outputPath, e)
+                                return
                         if state is not None:
                             await self._rotateProxy(subworker, state, attemptBytes > 0 or gotResponse)
                         else:
@@ -754,6 +776,9 @@ class HttpTaskStep(TaskStep):
         # github 换链后 packId 变为 github（release CDN 无按 IP 限速），不启用池
         self._proxyPool = getProxyPool() if self.task.packId == "http" or self.task.usesProxyPool else None
         self._swProxyState = {}
+        # 分片 -> 任务句柄：task.done() 即该分片已退出（完成/让位/失败返回），
+        # 是"左侧分片还活着、能并入"的判据（与代理池无关，非池模式同样成立）
+        self._swTasks: dict[HttpSubworker, asyncio.Task] = {}
 
         self.subworkers = self._loadRecord() if self.canUseRangeRequests else []
         isResuming = bool(self.subworkers)
@@ -784,10 +809,10 @@ class HttpTaskStep(TaskStep):
                                             and subworker.end not in (SpecialFileSize.NOT_SUPPORTED, SpecialFileSize.UNKNOWN)
                                             and subworker.position > subworker.end):
                                         continue
-                                    self._taskGroup.create_task(self._runSubworker(subworker, writer))
+                                    self._spawnSubworker(subworker, writer)
                                 if isResuming:
                                     for newSw in self._splitSlowest(self._poolAdjustedCount(self.subworkerCount - len(self.subworkers) + 1)):
-                                        self._taskGroup.create_task(self._runSubworker(newSw, writer))
+                                        self._spawnSubworker(newSw, writer)
                         finally:
                             if not supervisor.done():
                                 supervisor.cancel()

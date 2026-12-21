@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -38,9 +39,15 @@ PROBE_ENV_DROP = {"no_proxy", "http_proxy", "https_proxy"}
 PROBE_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 PROBE_WORKERS = 16
+# 扇出 xray 探活间隔：进程运行中死亡时 5 分钟内自愈重建池，避免下载对死端口 0 字节卡死
+HEAL_CHECK_INTERVAL_SECONDS = 300
 
 # v2rayN ConfigType：1 vmess / 3 shadowsocks / 4 socks5 / 5 vless / 6 trojan / 7 hysteria2
 PROTOCOLS = (1, 3, 4, 5, 6, 7)
+# xray 内置协议随 core 版本变化（如 26.x 移除 hysteria2）：启动失败时从日志定位不兼容节点，
+# 按协议或按节点排除后重建，排除记录持久化，保证跨次刷新节点集稳定可复用
+PROTOCOL_CT = {"vmess": 1, "shadowsocks": 3, "socks": 4, "vless": 5, "trojan": 6, "hysteria2": 7}
+MAX_REBUILD_TRIES = 32
 
 # ProfileItem 需要的列及缺省值；新库缺列时按 NULL 处理而非整体失败
 PROFILE_FIELDS = (
@@ -79,7 +86,18 @@ class V2raynNode:
 
     @property
     def isSupported(self) -> bool:
-        return self.ct in PROTOCOLS
+        if self.ct not in PROTOCOLS:
+            return False
+        if self.ct == 5 and not self.vlessEncrypted:
+            # xray 26+ 拒绝无加密 VLESS，且单个此类节点即可让整份扇出配置启动失败
+            return False
+        return True
+
+    @property
+    def vlessEncrypted(self) -> bool:
+        """VLESS 是否带 TLS 或 Reality（与 streamSettings 实际挂加密层的条件一致）。"""
+        sec = (self.security or self.streamSecurity or "").lower()
+        return bool(self.publicKey or self.sni or sec in ("tls", "xtls"))
 
 
 @dataclass
@@ -162,6 +180,65 @@ def loadV2raynNodes(dbFile: Path) -> list[V2raynNode]:
     return nodes
 
 
+# ============================================================ 节点连通预探测
+
+# 探测结果缓存有效期：heal 重建（5 分钟一次）不重复全量拨号；超过则重新探测
+REACH_CACHE_TTL = 30 * 60
+
+
+def _reachCacheFile(xrayDir: Path) -> Path:
+    return xrayDir / "node_reach_cache.json"
+
+
+def loadReachCache(xrayDir: Path) -> dict[str, float]:
+    """读节点连通缓存：{"地址:端口": 最近探测成功时刻}，只保留 TTL 内的记录。"""
+    try:
+        data = json.loads(_reachCacheFile(xrayDir).read_text(encoding="utf-8"))
+        now = time.time()
+        return {k: float(v) for k, v in data.items() if now - float(v) < REACH_CACHE_TTL}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def saveReachCache(xrayDir: Path, cache: dict[str, float]) -> None:
+    saveTextAtomically(_reachCacheFile(xrayDir), json.dumps(dict(sorted(cache.items()))))
+
+
+def probeNodesReachable(nodes: list[V2raynNode], xrayDir: Path,
+                        timeout: float = 4.0, workers: int = 128) -> list[V2raynNode]:
+    """并行真连接探测：只保留服务器端口 TCP 可达的节点，保持原顺序。
+
+    订阅库常积压大量已失效节点（实测 3839 个支持节点中 3814 个不可达）；
+    全部建扇出端口会让每次刷新把几十分钟浪费在死端口探测上。
+    同一服务器（地址:端口）只探测一次，多节点共享结果；
+    结果按 REACH_CACHE_TTL 缓存落盘，heal 快速重建时不重复全量拨号。
+    """
+    if not nodes:
+        return []
+    byServer: dict[str, tuple[str, int]] = {}
+    for n in nodes:
+        if n.addr and n.port:
+            byServer.setdefault(f"{n.addr}:{n.port}", (n.addr, n.port))
+    cache = loadReachCache(xrayDir)
+    toCheck = [key for key in byServer if key not in cache]
+    if toCheck:
+        def check(key: str) -> tuple[str, bool]:
+            addr, port = byServer[key]
+            try:
+                socket.create_connection((addr, port), timeout).close()
+                return key, True
+            except OSError:
+                return key, False
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for key, ok in ex.map(check, toCheck):
+                if ok:
+                    cache[key] = time.time()
+        # 负结果不缓存：节点恢复上线后下一轮探测立即可用
+        saveReachCache(xrayDir, cache)
+    return [n for n in nodes
+            if n.addr and n.port and f"{n.addr}:{n.port}" in cache]
+
+
 # ============================================================ xray 配置
 
 def streamSettings(node: V2raynNode) -> dict:
@@ -181,9 +258,10 @@ def streamSettings(node: V2raynNode) -> dict:
         }
     elif sec in ("tls", "xtls") or node.sni:
         settings["security"] = "tls"
+        # xray 26+ 已移除 allowInsecure 字段：带上（哪怕为 false）即整份配置启动失败，
+        # 故不再输出；证书校验不过的节点会探活失败被自动排除，不再致命
         tls = {"serverName": node.sni,
-               "fingerprint": node.fingerprint or "chrome",
-               "allowInsecure": node.allowInsecure}
+               "fingerprint": node.fingerprint or "chrome"}
         alpn = (node.alpn or "").strip()
         if alpn:
             tls["alpn"] = [a.strip() for a in alpn.replace("，", ",").split(",") if a.strip()]
@@ -407,8 +485,16 @@ def probeAll(urls: list[str], timeout: float, target: str = PROBE_TARGET) -> lis
 
 # ============================================================ xray 进程
 
-def startXray(command: list[str], logFile: Path) -> int | None:
-    """启动 xray 进程（隐藏窗口，日志追加到文件）；返回 pid，启动失败返回 None。"""
+def startXray(command: list[str], logFile: Path,
+              readyPort: int = 0, readyTimeout: float = 20.0) -> int | None:
+    """启动 xray 进程（隐藏窗口，日志追加到文件）；返回 pid，启动失败返回 None。
+
+    readyPort > 0 时以端口真正开始监听为启动成功：core 加载数千 outbound 的扇出
+    配置需要数百毫秒以上，期间可能随时拒收配置退出进程（实测 3844 节点配置在
+    启动后约 0.6s 被拒），固定睡 0.5 秒再探活会漏判这种"晚死"，把死 pid 写进
+    manifest，扇出整体瘫痪直到运行期探活兜底。
+    进程先退出或超时端口仍未监听时杀掉进程并返回 None，由调用方解析日志重建。
+    """
     logFile.parent.mkdir(parents=True, exist_ok=True)
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     try:
@@ -419,13 +505,27 @@ def startXray(command: list[str], logFile: Path) -> int | None:
                 creationflags=flags)
     except (OSError, ValueError):
         return None
-    time.sleep(0.5)
-    if process.poll() is not None:
-        return None
-    return process.pid
+    if readyPort <= 0:
+        time.sleep(0.5)
+        return process.pid if process.poll() is None else None
+    deadline = time.time() + readyTimeout
+    while True:
+        if process.poll() is not None:
+            return None
+        if isPortListening(readyPort):
+            return process.pid
+        if time.time() >= deadline:
+            logger.warning("扇出 xray {:.0f}s 内未监听端口 {}，终止进程", readyTimeout, readyPort)
+            stopXray(process.pid)
+            with suppress(Exception):
+                process.wait(5)
+            return None
+        time.sleep(0.25)
 
 
 def isXrayAlive(pid: int) -> bool:
+    """探测指定 pid 是否存活。任何异常（含 tasklist 偶发 stdout 为空）都按"不存活"处理：
+    本函数只是探活，抛异常会中断调用方的扇出重建（实测曾致 xray 挂掉后池更新静默失败）。"""
     if pid <= 0:
         return False
     if os.name == "nt":
@@ -434,7 +534,7 @@ def isXrayAlive(pid: int) -> bool:
                                capture_output=True, text=True, timeout=8)
         except (OSError, subprocess.SubprocessError):
             return False
-        for line in r.stdout.splitlines():
+        for line in (r.stdout or "").splitlines():
             parts = [p.strip() for p in line.split(",")]
             if len(parts) >= 2 and parts[1].strip('"') == str(pid):
                 return True
@@ -478,48 +578,128 @@ def saveTextAtomically(file: Path, text: str) -> None:
     os.replace(tmp, file)
 
 
+def loadDropped(file: Path) -> tuple[set[int], set[int]]:
+    """读持久化的 core 不兼容记录：(排除的协议 ct 集合, 排除的节点 indexId 集合)。"""
+    try:
+        data = json.loads(file.read_text(encoding="utf-8"))
+        return ({int(x) for x in data.get("cts", [])},
+                {int(x) for x in data.get("nodeIds", [])})
+    except (OSError, ValueError, TypeError, AttributeError):
+        return set(), set()
+
+
+def saveDropped(file: Path, cts: set[int], nodeIds: set[int]) -> None:
+    saveTextAtomically(file, json.dumps({"cts": sorted(cts), "nodeIds": sorted(nodeIds)}))
+
+
+def parseFatalNode(logFile: Path) -> tuple[int | None, int | None]:
+    """从 xray 日志最后一次启动失败行提取不兼容节点，返回 (协议 ct, 成员序号)。
+
+    core 不支持整个协议（unknown config id）返回 ct；单个节点配置被新 core 拒收
+    （如 TLS 字段被移除）按报错中的 outbound tag 返回成员序号。
+    只看最后一条 "Failed to start" 行，避免误读早前运行留下的陈旧报错；无法定位返回 (None, None)。
+    """
+    try:
+        with open(logFile, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 65536))
+            tail = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None, None
+    failure = None
+    for line in tail.splitlines():
+        if "Failed to start:" in line:
+            failure = line
+    if failure is None:
+        return None, None
+    m = re.search(r"unknown config id: (\w+)", failure)
+    if m:
+        return PROTOCOL_CT.get(m.group(1)), None
+    m = re.search(r"with tag out(\d+)", failure)
+    if m:
+        return None, int(m.group(1))
+    return None, None
+
+
 def ensureXray(nodes: list[V2raynNode], xrayExe: Path, xrayDir: Path, portBase: int,
-               start=None) -> tuple[list[XrayMember], bool] | None:
+               start=None, portWait: float = 20.0) -> tuple[list[XrayMember], bool] | None:
     """确保扇出 xray 在跑且与节点集匹配；返回 (成员列表, 是否复用)。启动失败返回 None。
 
     节点集不变且进程存活时复用端口不重启；否则杀掉自己启动的旧进程再重建。
-    start 注入自定义启动器（测试用），默认用 xray 二进制。
+    start 注入自定义启动器（测试用）；默认用 xray 二进制并等待首个扇出端口
+    真正开始监听（portWait 秒内），防止把尚未确认存活的 pid 写进 manifest。
+    core 不兼容的节点（排除记录 dropped_nodes.json）在复用判定之前剔除，
+    使节点集跨次刷新稳定、进程可复用。
     """
-    nodeIds = [n.indexId for n in nodes]
+    droppedFile = xrayDir / "dropped_nodes.json"
+    droppedCts, droppedIds = loadDropped(droppedFile)
+    remaining = [n for n in nodes if n.ct not in droppedCts and n.indexId not in droppedIds]
+    if not remaining:
+        logger.error("全部节点被 core 不兼容排除，无扇出")
+        return None
+    nodeIds = [n.indexId for n in remaining]
     manifestFile = xrayDir / "manifest.json"
     configFile = xrayDir / "xray_pool.json"
     manifest = loadManifest(manifestFile)
     if manifest is not None:
         if manifest.nodeIds == nodeIds and isXrayAlive(manifest.pid):
             members = [XrayMember(node=n, label=n.remarks or f"{n.addr}:{n.port}", localPort=p)
-                       for n, p in zip(nodes, manifest.ports)]
+                       for n, p in zip(remaining, manifest.ports)]
             return members, True
         if isXrayAlive(manifest.pid):
             stopXray(manifest.pid)
             time.sleep(0.5)
         with suppress(OSError):
             manifestFile.unlink()
-    ports = allocatePorts(portBase, len(nodes))
-    if ports is None:
-        logger.error("扇出端口分配失败：{} 起没有足够空闲端口", portBase)
-        return None
-    members = [XrayMember(node=n, label=n.remarks or f"{n.addr}:{n.port}", localPort=p)
-               for n, p in zip(nodes, ports)]
-    config, error = buildXrayConfig(members)
-    if config is None:
-        logger.error("生成 xray 配置失败: {}", error)
-        return None
-    xrayDir.mkdir(parents=True, exist_ok=True)
-    saveTextAtomically(configFile, json.dumps(config, indent=1, ensure_ascii=False))
-    if start is None:
-        start = lambda c: startXray([str(xrayExe), "run", "-c", str(c)], xrayDir / "xray_pool.log")
-    pid = start(configFile)
-    if pid is None:
-        logger.error("xray 启动失败，日志见 {}", xrayDir / "xray_pool.log")
-        return None
-    saveTextAtomically(manifestFile, json.dumps(
-        {"pid": pid, "nodeIds": nodeIds, "ports": [m.localPort for m in members]}, indent=1))
-    return members, False
+    realStart = start is None
+    for _ in range(MAX_REBUILD_TRIES):
+        ports = allocatePorts(portBase, len(remaining))
+        if ports is None:
+            logger.error("扇出端口分配失败：{} 起没有足够空闲端口", portBase)
+            return None
+        members = [XrayMember(node=n, label=n.remarks or f"{n.addr}:{n.port}", localPort=p)
+                   for n, p in zip(remaining, ports)]
+        config, error = buildXrayConfig(members)
+        if config is None:
+            logger.error("生成 xray 配置失败: {}", error)
+            return None
+        xrayDir.mkdir(parents=True, exist_ok=True)
+        saveTextAtomically(configFile, json.dumps(config, indent=1, ensure_ascii=False))
+        if realStart:
+            pid = startXray([str(xrayExe), "run", "-c", str(configFile)],
+                            xrayDir / "xray_pool.log",
+                            readyPort=ports[0], readyTimeout=portWait)
+        else:
+            pid = start(configFile)
+        if pid is not None:
+            saveTextAtomically(manifestFile, json.dumps(
+                {"pid": pid, "nodeIds": [n.indexId for n in remaining],
+                 "ports": [m.localPort for m in members]}, indent=1))
+            return members, False
+        ct, memberIdx = parseFatalNode(xrayDir / "xray_pool.log")
+        if ct is None and memberIdx is None:
+            logger.error("xray 启动失败，日志见 {}", xrayDir / "xray_pool.log")
+            return None
+        if ct is not None:
+            droppedCts.add(ct)
+            count = sum(1 for n in remaining if n.ct == ct)
+            remaining = [n for n in remaining if n.ct != ct]
+            logger.warning("xray core 不支持协议 CT={}，排除 {} 个节点后重建扇出", ct, count)
+        elif 0 <= memberIdx < len(remaining):
+            bad = remaining[memberIdx]
+            droppedIds.add(bad.indexId)
+            remaining = [n for n in remaining if n.indexId != bad.indexId]
+            logger.warning("xray 拒绝节点 {} 配置（成员 out{}），排除后重建扇出",
+                           bad.remarks or f"{bad.addr}:{bad.port}", memberIdx)
+        else:
+            logger.error("xray 启动失败且无法定位问题节点，日志见 {}", xrayDir / "xray_pool.log")
+            return None
+        saveDropped(droppedFile, droppedCts, droppedIds)
+        if not remaining:
+            logger.error("全部节点被 core 不兼容排除，无扇出")
+            return None
+    logger.error("xray 重建 {} 次后仍启动失败，日志见 {}", MAX_REBUILD_TRIES, xrayDir / "xray_pool.log")
+    return None
 
 
 def saveExitIps(xrayDir: Path, ips: dict[int, str]) -> None:
@@ -607,8 +787,17 @@ def refreshPool(v2raynDir: Path, publicSourceFile: Path, poolFile: Path, xrayDir
         if not nodes:
             warnings.append("v2rayN 库中没有可用节点")
         else:
-            localTotal = len(nodes)
-            ensured = ensureXray(nodes, xrayExe, xrayDir, portBase)
+            # 先对服务器端口做真连接预探测：订阅库常积压大量失效节点（实测 3839 个支持节点中
+            # 3814 个不可达），全量建扇出端口会让每次刷新的可用性探测把几十分钟浪费在死端口上
+            reachable = probeNodesReachable(nodes, xrayDir)
+            ensured = None
+            if not reachable:
+                warnings.append("节点连通预探测：无服务器可达，跳过本地扇出")
+            else:
+                localTotal = len(reachable)
+                if len(reachable) < len(nodes):
+                    logger.info("节点连通预探测: {}/{} 个服务器可达", len(reachable), len(nodes))
+                ensured = ensureXray(reachable, xrayExe, xrayDir, portBase, portWait=portWait)
             if ensured is None:
                 warnings.append("xray 启动失败，跳过本地扇出")
             else:
@@ -666,11 +855,15 @@ class ProxyPoolUpdater(QObject):
     """启动时或手动触发代理池刷新；拥有扇出 xray 进程的生命周期。"""
     started = Signal()
     finished = Signal(bool, str)
+    # 扇出 xray 运行中死亡（探活失败），请求主线程走常规刷新重建池
+    healRequested = Signal()
 
     def __init__(self, xrayDir: Path):
         super().__init__()
         self._xrayDir = xrayDir
         self._thread: threading.Thread | None = None
+        self._watcher: threading.Thread | None = None
+        self._stopEvent = threading.Event()
         self._lock = threading.Lock()
         self._isStopping = False
 
@@ -713,8 +906,37 @@ class ProxyPoolUpdater(QObject):
             message += f"；{w}" if message else w
         self.finished.emit(result.isPoolSaved, message or "代理池已更新")
 
+    def startWatcher(self, intervalSeconds: float = HEAL_CHECK_INTERVAL_SECONDS) -> None:
+        """周期探活扇出 xray；运行中死亡时请求主线程重建池。
+
+        扇出是独立进程，一旦死亡（崩溃、被外部清理等）池内端口全部失联，
+        下载任务只会持续换代理烧池拿不到字节（实测曾致 0 字节卡死十余小时）。
+        探活本身廉价（一次进程查询）；重建必须经主线程调 refresh()
+        （refresh 读取 cfg，不允许工作线程访问），故此处只发信号。
+        """
+        with self._lock:
+            if self._watcher is not None or self._isStopping:
+                return
+            self._watcher = threading.Thread(target=self._watchLoop,
+                                             args=(intervalSeconds,),
+                                             name="proxyPoolHeal", daemon=True)
+            self._watcher.start()
+
+    def _watchLoop(self, intervalSeconds: float) -> None:
+        while True:
+            # wait 返回 True 表示被 shutdown 置位，退出；超时返回 False，继续下一轮探活
+            if self._stopEvent.wait(intervalSeconds) or self._isStopping:
+                break
+            manifest = loadManifest(self._xrayDir / "manifest.json")
+            if manifest is None or isXrayAlive(manifest.pid):
+                continue
+            logger.warning("扇出 xray (pid={}) 已不在运行，请求重建代理池", manifest.pid)
+            self.healRequested.emit()
+
     def shutdown(self) -> None:
         """应用退出时调用：停掉自己启动的 xray，不留孤儿进程。"""
+        self._isStopping = True
+        self._stopEvent.set()
         self._isStopping = True
         if self._thread is not None:
             # 给启动阶段一点收尾时间；探测阶段耗时长，不阻塞退出

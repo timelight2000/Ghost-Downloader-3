@@ -308,7 +308,9 @@ def startApp(application: Application, primaryInstance: PrimaryInstance, isSilen
                             duration=6000, position=InfoBarPosition.BOTTOM_RIGHT, parent=window)
 
     proxyPoolUpdater.finished.connect(onProxyPoolRefreshFinished)
+    proxyPoolUpdater.healRequested.connect(proxyPoolUpdater.refresh)
     proxyPoolUpdater.refresh()
+    proxyPoolUpdater.startWatcher()
 
     def onTerminated() -> None:
         with suppress(RuntimeError):
