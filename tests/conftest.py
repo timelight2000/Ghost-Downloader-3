@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from typing import ClassVar
@@ -17,8 +18,20 @@ from PySide6.QtCore import QStandardPaths
 
 QStandardPaths.setTestModeEnabled(True)
 
+# Portable 数据目录按"启动目录下存在 ./GhostDownloader"判定（paths.py 导入时一次性
+# 求值）：测试若从仓库根启动，APP_DATA_DIR 会指向真实 portable 数据，config fixture
+# 的 rmtree 会清掉用户数据（实测发生过）。导入 app 之前把工作目录切进一次性沙箱并
+# 建出沙箱数据目录（激活 portable 分支），保证 APP_DATA_DIR 永远落在测试临时区，
+# 与从哪个目录运行 pytest 无关。
+_TEST_CWD = Path(tempfile.mkdtemp(prefix="ghd-tests-"))
+os.chdir(_TEST_CWD)
+(_TEST_CWD / "GhostDownloader").mkdir()
+
 from app.config.cfg import cfg
 from app.config.paths import APP_DATA_DIR
+
+assert APP_DATA_DIR == _TEST_CWD / "GhostDownloader", \
+    f"APP_DATA_DIR 意外指向真实数据目录: {APP_DATA_DIR}"
 from app.engine import Engine
 from app.models.pack import BinaryRuntime, FeaturePack, PackServices, TaskParser, VersionInfo
 from app.models.task import Task, TaskError, TaskOptions, TaskStep
