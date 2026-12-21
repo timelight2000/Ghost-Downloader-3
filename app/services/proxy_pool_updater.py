@@ -731,6 +731,34 @@ def sweepOrphanFanout(portBase: int, window: int = 1024,
     return killed
 
 
+def teardownFanout(xrayDir: Path, portBase: int,
+                   isAlive=None, kill=None, sweep=None) -> int:
+    """本轮刷新未建立本地扇出时拆解旧扇出，防止旧进程一直占端口区间与上游连接
+    （v2rayN 库节点集变化后已无可导入节点等）。先停 manifest 记录的 pid 并删
+    manifest，再按命令行指纹清扫不在 manifest 里的扇出孤儿（强杀/迁移遗留）。
+    只碰命令行含扇出配置指纹（proxy_pool_xray + xray_pool.json）的 xray；
+    v2rayN 自带 core、提权进程一律不碰。返回停掉的进程数。参数可注入（测试用）。
+    """
+    if isAlive is None:
+        isAlive = isXrayAlive
+    if kill is None:
+        kill = stopXray
+    if sweep is None:
+        sweep = sweepOrphanFanout
+    killed = 0
+    manifestFile = xrayDir / "manifest.json"
+    manifest = loadManifest(manifestFile)
+    if manifest is not None:
+        if isAlive(manifest.pid):
+            logger.info("停止旧扇出 xray (pid={})", manifest.pid)
+            kill(manifest.pid)
+            killed += 1
+        with suppress(OSError):
+            manifestFile.unlink()
+    killed += sweep(portBase, kill=kill)
+    return killed
+
+
 def ensureXray(nodes: list[V2raynNode], xrayExe: Path, xrayDir: Path, portBase: int,
                start=None, portWait: float = 20.0) -> tuple[list[XrayMember], bool] | None:
     """确保扇出 xray 在跑且与节点集匹配；返回 (成员列表, 是否复用)。启动失败返回 None。
@@ -887,12 +915,16 @@ def refreshPool(v2raynDir: Path, publicSourceFile: Path, poolFile: Path, xrayDir
     preProbe 开启时对节点服务器端口再做真连接预探测（默认关，信任 v2rayN 实测）；
     reverifyPublic 开启时对公网源逐一 ipify 再验证（默认关，源文件原样并入）。
     两个来源都探不到可用代理时保留旧池文件，防止误清空。
+    本轮无法建立本地扇出（无可导入节点/预探测全不可达/xray 重建失败）时拆解旧扇出：
+    停 manifest 进程、删 manifest、按指纹清扫孤儿，防止旧扇出永久占端口与上游。
+    库读取失败按瞬时故障，不动现有扇出。
     """
     startedAt = time.monotonic()
     warnings: list[str] = []
     localLines: list[str] = []
     localTotal = 0
     reusedXray = False
+    fanoutSkipped = False
 
     dbFile = v2raynDir / "guiConfigs" / "guiNDB.db"
     xrayExe = v2raynDir / "bin" / "xray" / "xray.exe"
@@ -903,25 +935,17 @@ def refreshPool(v2raynDir: Path, publicSourceFile: Path, poolFile: Path, xrayDir
     elif not xrayExe.is_file():
         warnings.append("xray.exe 缺失，跳过本地扇出")
     else:
+        dbReadFailed = False
         try:
             allNodes = loadV2raynNodes(dbFile, xrayDir)
         except (OSError, sqlite3.Error) as e:
             allNodes = []
+            dbReadFailed = True
             warnings.append(f"读取 v2rayN 库失败: {e}")
         nodes = [n for n in allNodes if n.isSupported]
         untested = sum(1 for n in allNodes if n.delay <= 0)
         unbuildable = [n for n in allNodes if n.delay > 0 and not n.isSupported]
-        if not nodes:
-            if allNodes:
-                reasons = []
-                if untested:
-                    reasons.append(f"{untested} 个未实测或测速失败")
-                if unbuildable:
-                    reasons.append("扇出无法表达 " + _describeUnbuildable(unbuildable))
-                warnings.append(f"v2rayN 库中没有可导入节点（{'、'.join(reasons)}），跳过本地扇出")
-            else:
-                warnings.append("v2rayN 库中没有节点，跳过本地扇出")
-        else:
+        if nodes:
             if unbuildable:
                 warnings.append("扇出无法表达 " + _describeUnbuildable(unbuildable) + "，相关节点已跳过")
             # 预探测（可选）：订阅库常积压大量失效节点（实测 3839 个支持节点中 3814 个
@@ -930,6 +954,7 @@ def refreshPool(v2raynDir: Path, publicSourceFile: Path, poolFile: Path, xrayDir
             ensured = None
             if not reachable:
                 warnings.append("节点连通预探测：无服务器可达，跳过本地扇出")
+                fanoutSkipped = True
             else:
                 localTotal = len(reachable)
                 if preProbe and len(reachable) < len(nodes):
@@ -937,6 +962,7 @@ def refreshPool(v2raynDir: Path, publicSourceFile: Path, poolFile: Path, xrayDir
                 ensured = ensureXray(reachable, xrayExe, xrayDir, portBase, portWait=portWait)
             if ensured is None:
                 warnings.append("xray 启动失败，跳过本地扇出")
+                fanoutSkipped = True
             else:
                 members, reusedXray = ensured
                 logger.info("本地扇出: {} 个节点, xray 复用={}", len(members), reusedXray)
@@ -949,6 +975,19 @@ def refreshPool(v2raynDir: Path, publicSourceFile: Path, poolFile: Path, xrayDir
                 saveExitIps(xrayDir, {int(urlsplit(u).port): ip
                                       for u, alive, ip in probed if alive and ip})
                 logger.info("本地扇出: {} 个端口, {} 个可用", len(urls), len(localLines))
+        elif not dbReadFailed:
+            if allNodes:
+                reasons = []
+                if untested:
+                    reasons.append(f"{untested} 个未实测或测速失败")
+                if unbuildable:
+                    reasons.append("扇出无法表达 " + _describeUnbuildable(unbuildable))
+                warnings.append(f"v2rayN 库中没有可导入节点（{'、'.join(reasons)}），跳过本地扇出")
+            else:
+                warnings.append("v2rayN 库中没有节点，跳过本地扇出")
+            fanoutSkipped = True
+    if fanoutSkipped:
+        teardownFanout(xrayDir, portBase)
 
     publicLines: list[str] = []
     publicTotal = 0

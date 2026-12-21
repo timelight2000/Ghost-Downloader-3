@@ -927,7 +927,7 @@ def test_refresh_pool_trusts_delay_without_pre_probe(tmp_path, monkeypatch):
     assert result.localTotal == 1
 
 
-def test_refresh_pool_strict_mode_imports_nothing_when_unmeasured(tmp_path):
+def test_refresh_pool_strict_mode_imports_nothing_when_unmeasured(tmp_path, monkeypatch):
     """严格模式：库中无 delay>0 节点时一个不导入（不建扇出），并明确告警。"""
     v2raynDir = tmp_path / "v2rayn"
     (v2raynDir / "guiConfigs").mkdir(parents=True)
@@ -938,6 +938,8 @@ def test_refresh_pool_strict_mode_imports_nothing_when_unmeasured(tmp_path):
     xrayExe = v2raynDir / "bin" / "xray" / "xray.exe"
     xrayExe.parent.mkdir(parents=True)
     xrayExe.write_bytes(b"fake")
+    # 跳过扇出会触发旧扇出拆解，其清扫查全局进程表：隔离之，避免误伤本机扇出
+    monkeypatch.setattr(ppu, "sweepOrphanFanout", lambda portBase, kill=None: 0)
     sourceFile = tmp_path / "source.txt"
     sourceFile.write_text("# empty\n", encoding="utf-8")
     poolFile = tmp_path / "proxy.txt"
@@ -946,6 +948,38 @@ def test_refresh_pool_strict_mode_imports_nothing_when_unmeasured(tmp_path):
     assert any("未实测或测速失败" in w for w in result.warnings)
     assert not result.isPoolSaved
     assert not (tmp_path / "xray" / "manifest.json").exists()
+
+
+def test_refresh_pool_stops_old_fanout_when_no_importable_nodes(tmp_path, monkeypatch):
+    """跳过本地扇出时拆解旧扇出：manifest 记录的进程被停、manifest 删除，
+    不留孤儿进程占端口（节点库整体重导入后无实测节点时实测发生）。"""
+    v2raynDir = tmp_path / "v2rayn"
+    (v2raynDir / "guiConfigs").mkdir(parents=True)
+    buildV2raynDb(v2raynDir / "guiConfigs" / "guiNDB.db", [
+        {"ConfigType": 1, "Address": "a.example", "Port": "443", "Remarks": "untested", "Delay": 0},
+    ])
+    xrayExe = v2raynDir / "bin" / "xray" / "xray.exe"
+    xrayExe.parent.mkdir(parents=True)
+    xrayExe.write_bytes(b"fake")
+    xrayDir = tmp_path / "xray"
+    xrayDir.mkdir()
+    oldPid = startXray(longRunningCommand(), xrayDir / "xray_pool.log")
+    ppu.saveTextAtomically(xrayDir / "manifest.json",
+                           json.dumps({"pid": oldPid, "nodeIds": [1], "ports": [11400]}))
+    swept: list[int] = []
+    monkeypatch.setattr(ppu, "sweepOrphanFanout",
+                        lambda portBase, kill=None: swept.append(portBase) or 0)
+    sourceFile = tmp_path / "source.txt"
+    sourceFile.write_text("# empty\n", encoding="utf-8")
+    poolFile = tmp_path / "proxy.txt"
+    try:
+        result = refreshPool(v2raynDir, sourceFile, poolFile, xrayDir, 11400)
+    finally:
+        waitForDead(oldPid)
+    assert not isXrayAlive(oldPid)
+    assert not (xrayDir / "manifest.json").exists()
+    assert swept == [11400]
+    assert any("未实测或测速失败" in w for w in result.warnings)
 
 
 def test_refresh_pool_warns_unbuildable_protocols(tmp_path, monkeypatch):
@@ -1022,6 +1056,46 @@ def test_sweep_orphan_fanout_kills_only_fingerprinted():
                               kill=killed.append)
     assert n == 1
     assert killed == [100]
+
+
+def test_tear_down_fanout_stops_live_pid_and_sweeps(tmp_path):
+    """拆解旧扇出：manifest 记录的存活进程被停、manifest 删除，清扫接力并拿到同一 kill。"""
+    xrayDir = tmp_path / "xray"
+    xrayDir.mkdir()
+    pid = startXray(longRunningCommand(), xrayDir / "xray.log")
+    ppu.saveTextAtomically(xrayDir / "manifest.json",
+                           json.dumps({"pid": pid, "nodeIds": [1], "ports": [11400]}))
+    swept: list[tuple] = []
+    try:
+        n = ppu.teardownFanout(xrayDir, 11400,
+                               sweep=lambda portBase, kill=None: swept.append((portBase, kill)) or 2)
+    finally:
+        waitForDead(pid)
+    assert not isXrayAlive(pid)
+    assert not (xrayDir / "manifest.json").exists()
+    assert n == 3
+    assert swept == [(11400, ppu.stopXray)]
+
+
+def test_tear_down_fanout_dead_pid_deletes_manifest_only(tmp_path):
+    """manifest 进程已死：只删 manifest 不重复杀，清扫照常接力。"""
+    xrayDir = tmp_path / "xray"
+    xrayDir.mkdir()
+    killed: list[int] = []
+    ppu.saveTextAtomically(xrayDir / "manifest.json",
+                           json.dumps({"pid": 1, "nodeIds": [1], "ports": [11400]}))
+    n = ppu.teardownFanout(xrayDir, 11400, isAlive=lambda pid: False,
+                           kill=killed.append, sweep=lambda portBase, kill=None: 1)
+    assert n == 1
+    assert killed == []
+    assert not (xrayDir / "manifest.json").exists()
+
+
+def test_tear_down_fanout_no_state_is_noop(tmp_path):
+    """无 manifest 无孤儿：拆解为空操作。"""
+    assert ppu.teardownFanout(tmp_path / "xray", 11400,
+                              isAlive=lambda pid: False,
+                              sweep=lambda portBase, kill=None: 0) == 0
 
 
 def test_run_system_text_tolerates_gbk_output(tmp_path):
