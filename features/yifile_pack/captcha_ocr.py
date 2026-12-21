@@ -96,16 +96,27 @@ def _slots(variant, items) -> dict[int, str]:
 
 
 def recognizeCaptcha(png: bytes) -> tuple[str | None, bool]:
-    """OCR 识别 yifile 验证码（纯本地推理，零联网）。
+    """识别 yifile 验证码（纯本地推理，零联网）。
 
-    管线（与参考项目实测一致）：去噪（众数底色 + 8 邻域孤立点）→
+    首选模板库（同源自监督模板 + 旋转搜索，留集 30/30；通用模型同条件仅 ~9%
+    整码正确率）；模板库缺失/分割失败时回退 RapidOCR 管线。
+
+    管线（RapidOCR 兜底，与参考项目实测一致）：去噪（众数底色 + 8 邻域孤立点）→
     只保留 4 种最频繁非底色颜色（每字一色，光晕是低频色）→
     1x 原尺寸识别（最准；放大引入 J→1、Z→2、V→A 混淆）→
     1x 漏字时用 6x/10x 补位。
 
-    返回 (4 位大写字母数字, 1x 独立给出完整 4 位)；
+    返回 (4 位大写字母数字, 模板库高置信 or RapidOCR 独立给出完整 4 位)；
     无可用结果、依赖缺失或推理异常时返回 (None, False)，调用方换图重试后报识别失败。
     """
+    # 1) 模板库（懒加载，避免与 captcha_template 循环导入）
+    try:
+        from .captcha_template import recognizeByTemplate
+        code, margin = recognizeByTemplate(png)
+        if code:
+            return code, margin >= 0.02
+    except Exception:
+        pass  # 模板库不可用（文件缺失/版本不匹配），走兜底
     if cv2 is None or np is None:
         return None, False
     try:
