@@ -119,9 +119,9 @@ async def test_finish_keeps_received_stream_as_file(startServer, tmp_path):
 
 
 async def test_run_falls_back_when_range_is_ignored(startServer, tmp_path):
-    content = buildFileContent(500)
+    content = buildFileContent(21_000)
     url = await startServer(buildFullBodyHandler(content))
-    task, step = buildStep(url, tmp_path, fileSize=500, subworkerCount=2)
+    task, step = buildStep(url, tmp_path, fileSize=21_000, subworkerCount=2)
 
     await runStep(step)
 
@@ -130,7 +130,7 @@ async def test_run_falls_back_when_range_is_ignored(startServer, tmp_path):
 
 async def test_run_sends_user_agent_on_every_request(startServer, tmp_path):
     userAgents = []
-    content = buildFileContent(100)
+    content = buildFileContent(21_000)
     handler = buildRangeHandler(content)
 
     async def recording(request):
@@ -138,7 +138,7 @@ async def test_run_sends_user_agent_on_every_request(startServer, tmp_path):
         return await handler(request)
 
     url = await startServer(recording)
-    task, step = buildStep(url, tmp_path, fileSize=100, subworkerCount=2, userAgent="GhostTest/1.0")
+    task, step = buildStep(url, tmp_path, fileSize=21_000, subworkerCount=2, userAgent="GhostTest/1.0")
 
     await runStep(step)
 
@@ -305,7 +305,7 @@ async def test_run_writes_original_bytes_when_range_counts_compressed_bytes(star
 
 
 async def test_run_writes_original_bytes_when_range_total_disagrees(startServer, tmp_path):
-    content = buildFileContent(20_000)
+    content = buildFileContent(41_000)
     compressed = gzip.compress(content)
     fullBody = buildSlowHandler(content)
     compressedRange = buildRangeHandler(compressed)
@@ -324,10 +324,10 @@ async def test_run_writes_original_bytes_when_range_total_disagrees(startServer,
 
 
 async def test_run_sends_one_request_per_subworker(startServer, tmp_path):
-    content = buildFileContent(1000)
+    content = buildFileContent(41_000)
     ranges = []
     url = await startServer(buildRangeRecorder(buildRangeHandler(content), ranges))
-    task, step = buildStep(url, tmp_path, fileSize=1000, subworkerCount=4)
+    task, step = buildStep(url, tmp_path, fileSize=41_000, subworkerCount=4)
 
     await runStep(step)
 
@@ -378,7 +378,7 @@ async def test_run_retries_first_request_after_server_error(startServer, tmp_pat
 
 
 async def test_run_writes_file_when_content_range_has_non_ascii_digits(startServer, tmp_path):
-    content = buildFileContent(1000)
+    content = buildFileContent(21_000)
     fullBody = buildFullBodyHandler(content)
 
     async def handler(request: web.Request) -> web.StreamResponse:
@@ -395,7 +395,7 @@ async def test_run_writes_file_when_content_range_has_non_ascii_digits(startServ
         return web.Response()
 
     url = await startServer(handler)
-    task, step = buildStep(url, tmp_path, fileSize=1000, subworkerCount=2)
+    task, step = buildStep(url, tmp_path, fileSize=21_000, subworkerCount=2)
 
     async with asyncio.timeout(4):
         await runStep(step)
@@ -532,7 +532,7 @@ async def test_run_exits_subworker_absorbed_during_write(startServer, tmp_path, 
     from app.platform.file_writer import FileWriter
     from features.http_pack import task as httpTaskModule
 
-    content = buildFileContent(20_000)
+    content = buildFileContent(60_000)
     midpoint = len(content) // 2
     rightWriting = asyncio.Event()
     leftAbsorbed = asyncio.Event()
@@ -609,7 +609,7 @@ async def test_run_keeps_progress_and_pausable_when_tail_subworker_gets_200(star
 
 @pytest.mark.parametrize("lateStatus", [200, 403])
 async def test_run_ignores_error_from_subworker_absorbed_in_flight(startServer, tmp_path, lateStatus):
-    content = buildFileContent(20_000)
+    content = buildFileContent(41_000)
     fullBody = buildFullBodyHandler(content)
 
     async def lateResponse(request: web.Request) -> web.StreamResponse:
@@ -631,7 +631,7 @@ async def test_run_ignores_error_from_subworker_absorbed_in_flight(startServer, 
 
 
 async def test_run_retries_and_preserves_progress_when_active_subworker_gets_200(startServer, tmp_path):
-    content = buildFileContent(20_000)
+    content = buildFileContent(41_000)
     rangeAttempts = 0
     secondHalfReceived = asyncio.Event()
 
@@ -853,3 +853,21 @@ async def test_run_strips_browser_ua_and_client_hints_when_profile_is_explicit(c
     assert not any(k.startswith("sec-ch-ua") for k in seen)
     assert seen["cookie"] == "sid=abc"
     assert seen["referer"] == "https://origin.example/"
+
+
+async def test_run_keeps_every_segment_above_ten_kb_for_small_file(config, startServer, tmp_path):
+    # 50KB 拆 8 段必有 ≤10KB 碎段：首拆按段大小下限收敛到 4 段，之后不再拆
+    content = buildFileContent(51_200)
+    ranges = []
+    url = await startServer(buildRangeRecorder(buildRangeHandler(content), ranges))
+    task, step = buildStep(url, tmp_path, fileSize=51_200, subworkerCount=8)
+
+    await runStep(step)
+
+    assert (tmp_path / "test.bin").read_bytes() == content
+    assert len(ranges) == 4  # 1 个满响应 + 3 个范围请求，一段一请求，无二次拆分
+    for r in ranges:
+        if not r:
+            continue
+        first, _, last = r.removeprefix("bytes=").partition("-")
+        assert int(last) - int(first) + 1 > 10 * 1024

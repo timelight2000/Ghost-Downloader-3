@@ -161,6 +161,10 @@ class ProxyPool:
         self.reload_if_changed()
         return sum(1 for e in self.entries if not e.in_use and not e.removed)
 
+    def non_blacklisted_count(self) -> int:
+        """可用代理数（未移除、未标黑，含占用中）：扇出目标段数的依据。"""
+        return sum(1 for e in self.entries if not e.removed and not e.blacklisted)
+
     def _pick(self, exclude: frozenset[ProxyEntry], fallback: bool) -> ProxyEntry | None:
         """抽取：未标黑优先 → 信誉高优先 → 同分中本任务验证过的（proven）优先 → 同分随机。
 

@@ -32,6 +32,9 @@ MAX_BAD_RANGE_RESPONSES = 3
 # 确认文件大小阶段：200 的 content-length 与探测值不符且小于此值，判定为 CDN
 # "出口 IP 冷却"错误页（如 YiFile 的 592 字节冷却页）；不小于此值视为服务端文件已更新
 SMALL_DRIFT_MAX = 1024 * 1024
+# 段大小下限：任何拆分（首拆/补满/再拆）都须让每段严格大于此值，
+# 否则小文件会被拆出 10KB 以下的碎段，每段白占一条代理连接
+MIN_SEGMENT_BYTES = 10 * 1024
 PERMANENT_STATUS = frozenset({400, 401, 403, 404, 405, 410, 451})
 FATAL_IO_ERRNO = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EIO})
 
@@ -216,6 +219,8 @@ class HttpTaskStep(TaskStep):
         slowest = max(self.subworkers, key=lambda sw: sw.end - sw.position + 1)
         remainingBytes = slowest.end - slowest.position + 1
         count = min(count, remainingBytes)
+        # 每段严格大于 MIN_SEGMENT_BYTES：小文件限制段数，防拆出 10KB 以下碎段
+        count = min(count, remainingBytes // (MIN_SEGMENT_BYTES + 1))
         if count < 2:
             return []
 
@@ -245,13 +250,13 @@ class HttpTaskStep(TaskStep):
         self._swTasks[subworker] = self._taskGroup.create_task(
             self._runSubworker(subworker, writer))
 
-    def _reassignSubworker(self) -> None:
+    def _reassignSubworker(self, count: int = 2) -> None:
         if self.fileSize <= 0:
             return
         slowest = max(self.subworkers, key=lambda sw: sw.end - sw.position + 1)
         if slowest.end - slowest.position + 1 < cfg.maxReassignSize.value * 1024:
             return
-        for newSw in self._splitSlowest(self._poolAdjustedCount(2)):
+        for newSw in self._splitSlowest(self._poolAdjustedCount(count)):
             self._spawnSubworker(newSw, self._writer)
 
     def _autoSpeedUp(self) -> None:
@@ -296,6 +301,21 @@ class HttpTaskStep(TaskStep):
                 logger.info("继续自动加速，subworker 增加比: {:.2%}, 速度提升比: {:.2%}",
                             workerRatio, speedRatio)
 
+    def _activeSubworkerCount(self) -> int:
+        """正在下载的分片数：未完成且未退出。
+
+        绑定代理失败而退出的分片不占代理，其区间由左侧过读并入，不占并发名额；
+        已完成的分片同样不计。
+        """
+        count = 0
+        for sw in self.subworkers:
+            if sw.position > sw.end:
+                continue
+            task = self._swTasks.get(sw)
+            if task is None or not task.done():
+                count += 1
+        return count
+
     def _poolAdjustedCount(self, requested: int) -> int:
         """池模式：拆分出的新分片数受代理池限制（总体并发上限 MAX_POOL_SUBWORKERS）。
 
@@ -306,8 +326,34 @@ class HttpTaskStep(TaskStep):
         if pool is None:
             return requested
         cap = min(MAX_POOL_SUBWORKERS, pool.total_count())
-        active = sum(1 for sw in self.subworkers if sw.position <= sw.end)
+        active = self._activeSubworkerCount()
         return max(0, min(requested, cap - active + 1, pool.available_count() + 1))
+
+    def _targetSubworkerCount(self) -> int:
+        """目标段数：池模式补满到 min(100, 可用代理数)；非池模式保持用户设置的并发数。"""
+        pool = self._proxyPool
+        if pool is None:
+            return self.subworkerCount
+        return min(MAX_POOL_SUBWORKERS, pool.non_blacklisted_count())
+
+    def _topUpSubworkers(self) -> None:
+        """池模式：段数低于目标时持续拆分最慢段补满（监控循环每秒调用一次）。
+
+        不做"提速判定"：各代理速度差异大，"加段不提速"是慢代理噪声而非停止加段
+        的信号；并发由目标与空闲代理数封顶，失败段由左侧过读并入兜底，补满恒安全。
+        不支持 Range 时无段可拆（单流下载），且此时首个 tick 先于主拆分循环运行，
+        拆分会造成重复分片。
+        """
+        if (self._proxyPool is None or not self.canUseRangeRequests
+                or not cfg.autoSpeedUp.value):
+            return
+        target = self._targetSubworkerCount()
+        active = self._activeSubworkerCount()
+        if active >= target:
+            return
+        # 最慢段拆成 k 份需 k-1 个新代理：gap+1 表示"尽量补齐差距"，
+        # 空闲代理不足时由 _poolAdjustedCount 收敛（0 空闲则本次不拆）
+        self._reassignSubworker(target - active + 1)
 
     def _bindProxy(self, subworker: HttpSubworker) -> _SwProxyState | None:
         """池模式：为分片绑定代理。非池模式返回 None；无空闲代理时分片直接退出，区间由左侧分片并入。"""
@@ -428,7 +474,10 @@ class HttpTaskStep(TaskStep):
                     self.progress = 0
 
                 self._evalProxyWindows()
-                self._autoSpeedUp()
+                if self._proxyPool is None:
+                    self._autoSpeedUp()
+                else:
+                    self._topUpSubworkers()
                 await asyncio.sleep(1)
         except CancelledError:
             pass
@@ -680,7 +729,7 @@ class HttpTaskStep(TaskStep):
                                     raise Exception(f"服务器拒绝了范围请求，状态码：{status}")
                             self._effectiveUrl = str(response.url)
                             if len(self.subworkers) == 1 and self.canUseRangeRequests:
-                                for newSw in self._splitSlowest(self._poolAdjustedCount(self.subworkerCount)):
+                                for newSw in self._splitSlowest(self._poolAdjustedCount(self._targetSubworkerCount())):
                                     self._spawnSubworker(newSw, writer)
                             async for chunk in response.stream():
                                 if isinstance(chunk, HeaderMap) or not chunk:

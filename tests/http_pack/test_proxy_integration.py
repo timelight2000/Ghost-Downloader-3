@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -37,6 +38,24 @@ def buildStep(url: str, tmp_path: Path, *, fileSize: int, subworkerCount: int = 
     task = HttpTask(name="test.bin", url=url, outputFolder=tmp_path, fileSize=fileSize, steps=[step])
     task.setStatus(TaskStatus.RUNNING)
     return task, step
+
+
+def buildTrickleHandler(content: bytes, *, chunk: int = 32 * 1024, delay: float = 0.05):
+    """尊重 Range 的正向代理：按恒定慢速流出请求区间（钉住下载时长，供补满时机断言）。"""
+    async def handler(request: web.Request) -> web.StreamResponse:
+        rangeHeader = request.headers.get("Range")
+        first, _, last = (rangeHeader or f"bytes=0-{len(content) - 1}").removeprefix("bytes=").partition("-")
+        start = int(first)
+        end = int(last) if last else len(content) - 1
+        headers = {"Content-Range": f"bytes {start}-{end}/{len(content)}"} if rangeHeader else {}
+        response = web.StreamResponse(status=206 if rangeHeader else 200, headers=headers)
+        response.content_length = end - start + 1
+        await response.prepare(request)
+        for offset in range(start, end + 1, chunk):
+            await response.write(content[offset:min(offset + chunk, end + 1)])
+            await asyncio.sleep(delay)
+        return response
+    return handler
 
 
 async def test_blackhole_proxy_is_blacklisted_and_rotated(config, startServer, tmp_path, monkeypatch):
@@ -274,3 +293,96 @@ async def test_pool_proxy_creds_are_not_logged(config, startServer, tmp_path):
         logger.remove(sinkId)
         silent.close()
         await silent.wait_closed()
+
+
+async def test_pool_mode_splits_to_pool_size_on_first_response(config, startServer, tmp_path):
+    # 池模式不做提速判定：首响应后一次拆到 min(100, 池内代理数) 段，每段一个代理
+    content = buildFileContent(1_000_000)
+    origins = [await startServer(buildTrickleHandler(content)) for _ in range(5)]
+    pool = enablePool(tmp_path, [origin.rsplit("/", 1)[0] for origin in origins])
+
+    task, step = buildStep(origins[0], tmp_path, fileSize=len(content))
+
+    async with asyncio.timeout(10):
+        await runStep(step)
+
+    assert (tmp_path / "test.bin").read_bytes() == content
+    assert all(e.proven for e in pool.entries)
+    assert all(e.reputation == 101 for e in pool.entries)
+
+
+async def test_pool_mode_caps_segments_at_max_subworkers(config, startServer, tmp_path, monkeypatch):
+    import features.http_pack.task as httpTaskModule
+    monkeypatch.setattr(httpTaskModule, "MAX_POOL_SUBWORKERS", 3)
+
+    content = buildFileContent(1_000_000)
+    origins = [await startServer(buildTrickleHandler(content)) for _ in range(5)]
+    pool = enablePool(tmp_path, [origin.rsplit("/", 1)[0] for origin in origins])
+
+    task, step = buildStep(origins[0], tmp_path, fileSize=len(content))
+
+    async with asyncio.timeout(10):
+        await runStep(step)
+
+    assert (tmp_path / "test.bin").read_bytes() == content
+    proven = [e for e in pool.entries if e.proven]
+    assert len(proven) == 3
+    assert all(e.reputation == 101 for e in proven)
+    assert all(e.reputation == 100 for e in pool.entries if not e.proven)
+
+
+async def test_pool_mode_tops_up_segments_when_proxies_added(config, startServer, tmp_path):
+    # 下载中途向池里追加代理：补满循环无需提速判定，持续拆分最慢段直到段数达到新目标
+    content = buildFileContent(8 * 1024 * 1024)
+    origins = [await startServer(buildTrickleHandler(content)) for _ in range(5)]
+    bases = [origin.rsplit("/", 1)[0] for origin in origins]
+    pool = enablePool(tmp_path, bases[:3])
+
+    task, step = buildStep(origins[0], tmp_path, fileSize=len(content))
+    run = asyncio.create_task(runStep(step))
+    await waitUntil(lambda: pool.available_count() == 0, timeout=5)
+    Path(cfg.proxyPoolPath.value).write_text("\n".join(bases) + "\n", encoding="utf-8")
+    try:
+        async with asyncio.timeout(20):
+            await run
+    except BaseException:
+        if not run.done():
+            run.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await run
+        raise
+
+    assert (tmp_path / "test.bin").read_bytes() == content
+    # 池里每个代理都至少完成过一段（中途追加的两个也不例外）；
+    # 完成再拆可能让同一代理串行服务多段，故只断言下限
+    assert all(e.proven for e in pool.entries)
+    assert all(e.reputation >= 101 for e in pool.entries)
+
+
+async def test_pool_mode_keeps_segment_count_when_auto_speed_up_disabled(config, startServer, tmp_path, monkeypatch):
+    # autoSpeedUp 是池模式扩容开关：关闭后中途追加的代理不再用于补段
+    monkeypatch.setattr(cfg.autoSpeedUp, "value", False)
+
+    content = buildFileContent(8 * 1024 * 1024)
+    origins = [await startServer(buildTrickleHandler(content)) for _ in range(5)]
+    bases = [origin.rsplit("/", 1)[0] for origin in origins]
+    pool = enablePool(tmp_path, bases[:3])
+
+    task, step = buildStep(origins[0], tmp_path, fileSize=len(content))
+    run = asyncio.create_task(runStep(step))
+    await waitUntil(lambda: pool.available_count() == 0, timeout=5)
+    Path(cfg.proxyPoolPath.value).write_text("\n".join(bases) + "\n", encoding="utf-8")
+    try:
+        async with asyncio.timeout(20):
+            await run
+    except BaseException:
+        if not run.done():
+            run.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await run
+        raise
+
+    assert (tmp_path / "test.bin").read_bytes() == content
+    proven = [e for e in pool.entries if e.proven]
+    assert len(proven) == 3
+    assert all(e.reputation == 100 and not e.proven for e in pool.entries if not e.proven)
